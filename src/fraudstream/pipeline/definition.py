@@ -14,6 +14,9 @@ Why plain data, not the SageMaker Python SDK: the definition is just JSON, so
 References: {"Get": "Parameters.X"} is a run-time parameter, {"Get": "Steps.Y..."}
       is an output of an earlier step, and Std:Join builds a string at run time.
       SageMaker works out the step order from these references.
+Started from: the GitHub workflow (launch.py) and, after drift, the retrain
+      check (fraudstream.retrain). GitCommit defaults to the commit that was last
+      published, so a run started without it still records which code it used.
 Outputs: every run writes under models/fraud-pipeline/runs/<execution id>/ in the
       artefacts bucket - the only place the pipeline's role may write.
 """
@@ -40,10 +43,12 @@ XGBOOST_IMAGE = {
 # container arguments are strings in SageMaker's API anyway. The gate's rules are
 # deliberately NOT parameters - changing what "good enough" means needs a PR.
 PARAMETERS = {
-    "GitCommit": "unknown",  # recorded in the model's lineage
-    "DatasetVersion": "v2",  # folder under s3://fs-datasets-<account>/transactions/
+    "GitCommit": "unknown",  # recorded in the model's lineage (set to the published commit)
+    "DatasetPrefix": "transactions",  # transactions (generated) or live (from a session)
+    "DatasetVersion": "v2",  # folder under s3://fs-datasets-<account>/<DatasetPrefix>/
     "TrainDays": "21",
     "ValidDays": "4",
+    "SkipDays": "0",  # days left out before training starts (e.g. before a drift)
     "NEstimators": str(XGB_PARAMS["n_estimators"]),
     "MaxDepth": str(XGB_PARAMS["max_depth"]),
     "LearningRate": str(XGB_PARAMS["learning_rate"]),
@@ -58,6 +63,7 @@ class PipelineConfig:
     image_tag: str  # fs/pipeline:<tag> - the commit the image was built from
     code_uri: str  # s3://.../sourcedir.tar.gz - train_entry.py plus the package
     region: str = "us-east-1"
+    git_commit: str = "unknown"  # the default GitCommit, so runs started elsewhere keep lineage
 
     @property
     def role_arn(self) -> str:
@@ -160,11 +166,21 @@ def run_uri(cfg: PipelineConfig, part: str) -> dict:
 
 
 def prepare_step(cfg: PipelineConfig) -> dict:
-    dataset = join(f"s3://{cfg.datasets_bucket}/transactions/", param("DatasetVersion"), "/")
+    dataset = join(
+        f"s3://{cfg.datasets_bucket}/", param("DatasetPrefix"), "/", param("DatasetVersion"), "/"
+    )
     return _processing(
         cfg,
         "Prepare",
-        ["prepare", "--train-days", param("TrainDays"), "--valid-days", param("ValidDays")],
+        [
+            "prepare",
+            "--train-days",
+            param("TrainDays"),
+            "--valid-days",
+            param("ValidDays"),
+            "--skip-days",
+            param("SkipDays"),
+        ],
         inputs=[_input("dataset", dataset)],
         outputs=[_output("data", run_uri(cfg, "data"))],
     )
@@ -304,7 +320,7 @@ def build_definition(cfg: PipelineConfig) -> dict:
         "Metadata": {},
         "Parameters": [
             {"Name": name, "Type": "String", "DefaultValue": default}
-            for name, default in PARAMETERS.items()
+            for name, default in {**PARAMETERS, "GitCommit": cfg.git_commit}.items()
         ],
         "Steps": [prepare_step(cfg), train_step(cfg), evaluate_step(cfg), gate_step(cfg)],
     }

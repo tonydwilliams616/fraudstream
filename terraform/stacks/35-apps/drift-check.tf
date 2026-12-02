@@ -6,8 +6,8 @@
 #       (fraudstream/monitoring/check.py). It compares the previous hour of the
 #       scored archive with the serving model's own drift baseline, publishes
 #       PSI per feature to CloudWatch (namespace fraudstream/drift), and exits.
-#       An alarm on MaxAlarmPSI > 0.25 emails the ops-alerts topic; Phase 6f
-#       will also start a retrain from it.
+#       An alarm on MaxAlarmPSI > 0.25 emails the ops-alerts topic and files a
+#       retrain request (retrain.tf, Phase 6f).
 # Why:  SageMaker Model Monitor is closed to new AWS customers, so drift is our
 #       own code. A scheduled task (the ECS version of a Kubernetes CronJob)
 #       runs for about a minute an hour and costs nothing in between.
@@ -22,7 +22,7 @@
 # Roles: both come from 19-ml (roles-monitoring.tf) - read-only S3 + one
 #       metrics namespace for the task, RunTask on this one family for the
 #       scheduler.
-# Cost: 0.5 vCPU / 1 GB x86 for ~1 minute an hour + ~16 custom metrics
+# Cost: 0.5 vCPU / 2 GB x86 for ~1 minute an hour + ~16 custom metrics
 #       (prorated) - about $0.01 for each hour the stack is up. Ephemeral:
 #       destroyed with the rest of 35-apps every night.
 # -----------------------------------------------------------------------------
@@ -49,7 +49,7 @@ resource "aws_ecs_task_definition" "drift_check" {
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = 512
-  memory                   = 1024
+  memory                   = 2048 # an hour at 20 a second is ~72,000 records
   execution_role_arn       = local.ml.ecs_task_execution_role_arn
   task_role_arn            = local.ml.drift_check.task_role_arn
 

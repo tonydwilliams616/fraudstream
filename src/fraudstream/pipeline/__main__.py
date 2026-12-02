@@ -3,7 +3,7 @@
 What: the command line for the steps that run in our own image (the train step
       runs in SageMaker's XGBoost container, see train_entry.py). Defaults are the
       folders SageMaker Processing mounts, so the pipeline passes only what differs.
-  prepare   --dataset DIR --out DIR --train-days N --valid-days N
+  prepare   --dataset DIR --out DIR --train-days N --valid-days N [--skip-days N]
   evaluate  --model DIR --data DIR --out DIR --run-id ID --git-commit SHA
             [--no-champion] [--n-estimators/--max-depth/--learning-rate as trained]
             [--min-pr-auc --pr-auc-tolerance --recall-tolerance]
@@ -41,6 +41,7 @@ def parse(argv):
     pr.add_argument("--out", type=Path, default=PROC / "output" / "data")
     pr.add_argument("--train-days", type=int, default=21)
     pr.add_argument("--valid-days", type=int, default=4)
+    pr.add_argument("--skip-days", type=int, default=0, help="leave the first N days out")
 
     ev = sub.add_parser("evaluate")
     ev.add_argument("--model", type=Path, default=PROC / "input" / "model")
@@ -69,7 +70,9 @@ def parse(argv):
 def main(argv: list[str] | None = None, clients=None) -> int:
     args = parse(sys.argv[1:] if argv is None else argv)
     if args.step == "prepare":
-        info = prepare_data(args.dataset, args.out, args.train_days, args.valid_days)
+        info = prepare_data(
+            args.dataset, args.out, args.train_days, args.valid_days, args.skip_days
+        )
         print(json.dumps(info["split"]))
         return 0
 

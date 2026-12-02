@@ -6,8 +6,9 @@
 #     scored archive, read drift baselines from pipeline runs, publish metrics
 #     to its own CloudWatch namespace. Nothing else - it can't write to S3,
 #     touch the model or start a retrain.
-#   - SCHEDULER role: what EventBridge Scheduler may do when the hour comes:
-#     start that one task definition, handing it its two roles.
+#   - SCHEDULER role: what EventBridge Scheduler may do when a schedule fires:
+#     start the drift check (hourly) or the retrain check (every 15 minutes,
+#     Phase 6f - its own role is in roles-retrain.tf), handing each its roles.
 # Why here: roles are persistent and free, and 19-ml already owns every role and
 # fixed name the ephemeral stacks use. 35-apps creates the task, schedule and
 # alarm, and is destroyed every night.
@@ -85,21 +86,28 @@ data "aws_iam_policy_document" "scheduler_assume" {
 
 resource "aws_iam_role" "drift_scheduler" {
   name               = "${local.name}-drift-scheduler"
-  description        = "EventBridge Scheduler: starts the hourly drift check task"
+  description        = "EventBridge Scheduler: starts the drift check and retrain check tasks"
   assume_role_policy = data.aws_iam_policy_document.scheduler_assume.json
 }
 
 data "aws_iam_policy_document" "drift_scheduler" {
   statement {
-    sid       = "StartDriftCheck"
-    actions   = ["ecs:RunTask"]
-    resources = ["arn:aws:ecs:${var.aws_region}:${var.aws_account_id}:task-definition/${local.drift_check_family}:*"]
+    sid     = "StartScheduledTasks"
+    actions = ["ecs:RunTask"]
+    resources = [
+      "arn:aws:ecs:${var.aws_region}:${var.aws_account_id}:task-definition/${local.drift_check_family}:*",
+      "arn:aws:ecs:${var.aws_region}:${var.aws_account_id}:task-definition/${local.retrain_check_family}:*",
+    ]
   }
 
   statement {
     sid       = "HandOverTaskRoles"
     actions   = ["iam:PassRole"]
-    resources = [aws_iam_role.ecs_task_execution.arn, aws_iam_role.drift_check.arn]
+    resources = [
+      aws_iam_role.ecs_task_execution.arn,
+      aws_iam_role.drift_check.arn,
+      aws_iam_role.retrain_check.arn,
+    ]
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"

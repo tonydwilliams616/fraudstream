@@ -2,6 +2,7 @@
 
 What:
   prepare_data()       dataset version -> features + time split -> train/valid/test CSV
+                       (skip_days leaves early days out, e.g. the days before a drift)
                        plus info.json (dataset, fingerprint, feature schema, split) and
                        drift-baseline.json (how each feature was spread out in the
                        training rows - what the hourly drift check compares live data with)
@@ -45,10 +46,12 @@ PARTS = ("train", "valid", "test")
 
 
 # --- prepare --------------------------------------------------------------------
-def prepare_data(dataset_dir: Path, out_dir: Path, train_days: int, valid_days: int) -> dict:
+def prepare_data(
+    dataset_dir: Path, out_dir: Path, train_days: int, valid_days: int, skip_days: int = 0
+) -> dict:
     """Write train/valid/test CSVs and info.json for a saved dataset version."""
     dataset, manifest = load_version(Path(dataset_dir))  # checks every file against the manifest
-    data = prepare(dataset, manifest, train_days, valid_days)
+    data = prepare(dataset, manifest, train_days, valid_days, skip_days)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for name in PARTS:

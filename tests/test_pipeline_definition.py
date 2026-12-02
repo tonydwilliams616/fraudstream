@@ -5,7 +5,8 @@ What: the definition has the four steps in order with the gate choosing between
       that exists (a typo would otherwise only show up as a failed run in AWS);
       hyperparameters are strings; every output lands under the runs/ prefix the
       pipeline role may write to; parameter defaults match the code's own
-      defaults; the code bundle has the entry point on top and is reproducible;
+      defaults; the dataset path and skip days reach the Prepare step; GitCommit
+      defaults to the published commit; the code bundle has the entry point on top and is reproducible;
       and the run outcome is classified correctly.
 Why:  SageMaker checks a definition only when it runs it. These tests catch the
       mistakes that would otherwise cost a 15-minute run to discover.
@@ -124,6 +125,31 @@ def test_parameter_defaults_match_the_code():
     prepare = cli.parse(["prepare"])
     assert PARAMETERS["TrainDays"] == str(prepare.train_days)
     assert PARAMETERS["ValidDays"] == str(prepare.valid_days)
+    assert PARAMETERS["SkipDays"] == str(prepare.skip_days)
+
+
+def test_dataset_path_and_skip_days_reach_the_prepare_step():
+    prepare = DEF["Steps"][0]["Arguments"]
+    uri = prepare["ProcessingInputs"][0]["S3Input"]["S3Uri"]["Std:Join"]["Values"]
+    assert uri == [
+        "s3://fs-datasets-123456789012/",
+        {"Get": "Parameters.DatasetPrefix"},
+        "/",
+        {"Get": "Parameters.DatasetVersion"},
+        "/",
+    ]
+    args = prepare["AppSpecification"]["ContainerArguments"]
+    assert args[args.index("--skip-days") + 1] == {"Get": "Parameters.SkipDays"}
+    defaults = {p["Name"]: p["DefaultValue"] for p in DEF["Parameters"]}
+    assert defaults["DatasetPrefix"] == "transactions"  # old runs read the same folder as before
+
+
+def test_git_commit_defaults_to_the_published_commit():
+    cfg = PipelineConfig(
+        account_id="123456789012", image_tag="abc", code_uri="s3://x", git_commit="abc"
+    )
+    defaults = {p["Name"]: p["DefaultValue"] for p in build_definition(cfg)["Parameters"]}
+    assert defaults["GitCommit"] == "abc"  # a run started by the retrain check keeps its lineage
 
 
 def test_code_bundle_has_the_entry_point_and_is_reproducible():

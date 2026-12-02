@@ -155,7 +155,11 @@ def parse(argv):
     p.add_argument("--git-commit", required=True, help="full commit SHA of the code")
     p.add_argument("--image-tag", help="fs/pipeline image tag (default: --git-commit)")
     p.add_argument("--region", default="us-east-1")
+    p.add_argument("--dataset-prefix", help="transactions (default) or live")
     p.add_argument("--dataset-version")
+    p.add_argument("--train-days")
+    p.add_argument("--valid-days")
+    p.add_argument("--skip-days")
     p.add_argument("--n-estimators")
     p.add_argument("--max-depth")
     p.add_argument("--learning-rate")
@@ -179,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
         image_tag=args.image_tag or args.git_commit,
         code_uri=code_uri,
         region=args.region,
+        git_commit=args.git_commit,
     )
     print(f"Code:     {code_uri}")
     print(f"Image:    {cfg.pipeline_image}")
@@ -187,7 +192,11 @@ def main(argv: list[str] | None = None) -> int:
     params = {
         name: value
         for name, value in {
+            "DatasetPrefix": args.dataset_prefix,
             "DatasetVersion": args.dataset_version,
+            "TrainDays": args.train_days,
+            "ValidDays": args.valid_days,
+            "SkipDays": args.skip_days,
             "NEstimators": args.n_estimators,
             "MaxDepth": args.max_depth,
             "LearningRate": args.learning_rate,

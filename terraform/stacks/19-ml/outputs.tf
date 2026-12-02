@@ -71,6 +71,16 @@ output "drift_check" {
   }
 }
 
+output "retrain_check" {
+  description = "Retrain check (6f): task family, task role, the fixed name of its request queue, and the scheduler role that starts it."
+  value = {
+    family             = local.retrain_check_family
+    task_role_arn      = aws_iam_role.retrain_check.arn
+    queue_name         = local.retrain_queue_name
+    scheduler_role_arn = aws_iam_role.drift_scheduler.arn
+  }
+}
+
 output "dataset_version" {
   description = "Dataset version the apps read reference tables from (the task roles may read only this one)."
   value       = var.dataset_version
