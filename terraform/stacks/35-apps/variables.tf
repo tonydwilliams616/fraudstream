@@ -28,9 +28,9 @@ variable "simulator_image_tag" {
 }
 
 variable "simulator_rate" {
-  description = "Transactions per second the simulator sends (~864,000 a day at 10)."
+  description = "Transactions per second the simulator sends. At 20 (~1.7M a day), one simulated day (~16,800 transactions) passes in about 14 real minutes, so chargebacks mature fast enough for a drift-to-retrain test in one session. The consumer and endpoint handled this in the Phase 4 load test."
   type        = number
-  default     = 10
+  default     = 20
 }
 
 variable "simulator_desired_count" {
@@ -123,4 +123,22 @@ variable "drift_check_schedule" {
   description = "When the drift check runs (EventBridge Scheduler expression, UTC). 5 past the hour, so the previous hour's archive is complete."
   type        = string
   default     = "cron(5 * * * ? *)"
+}
+
+variable "retrain_check_schedule" {
+  description = "When the retrain check runs (EventBridge Scheduler expression). With no open request it exits at once."
+  type        = string
+  default     = "rate(15 minutes)"
+}
+
+variable "retrain_train_days" {
+  description = "Post-drift days a drift-triggered retrain trains on (the pipeline's TrainDays)."
+  type        = number
+  default     = 2
+}
+
+variable "retrain_valid_days" {
+  description = "Post-drift days after those for validation (ValidDays). At least one more matured day is kept for the test."
+  type        = number
+  default     = 1
 }

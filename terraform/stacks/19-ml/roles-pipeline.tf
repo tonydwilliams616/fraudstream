@@ -3,12 +3,12 @@
 #
 # The pipeline (fs-fraud-training, defined in Python and upserted by GitHub
 # Actions) uses this one role both to start its jobs and inside them:
-#   prepare  (fs/pipeline image)       read a dataset version
+#   prepare  (fs/pipeline image)       read a dataset version (generated or live)
 #   train    (SageMaker XGBoost image) read the prepared data, write the model
 #   evaluate (fs/pipeline image)       read the champion from the registry
 #   register (fs/pipeline image)       add the challenger to fs-fraud-detection
 # What it may do, and nothing more:
-#   - read datasets/transactions/*; read artefacts/models/* (champions, code)
+#   - read datasets/transactions/* and live/*; read artefacts/models/* (champions, code)
 #   - write only under artefacts/models/fraud-pipeline/* (its own runs)
 #   - pull its two images; write its logs and training metrics
 #   - create/describe/stop processing and training jobs, passing ONLY itself
@@ -35,7 +35,7 @@ data "aws_iam_policy_document" "sagemaker_pipeline" {
   statement {
     sid       = "ReadDatasets"
     actions   = ["s3:GetObject"]
-    resources = ["${local.buckets["datasets"]}/transactions/*"]
+    resources = ["${local.buckets["datasets"]}/transactions/*", "${local.buckets["datasets"]}/live/*"]
   }
 
   statement {
@@ -46,7 +46,7 @@ data "aws_iam_policy_document" "sagemaker_pipeline" {
     condition {
       test     = "StringLike"
       variable = "s3:prefix"
-      values   = ["transactions/*"]
+      values   = ["transactions/*", "live/*"]
     }
   }
 

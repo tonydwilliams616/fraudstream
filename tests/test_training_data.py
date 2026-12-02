@@ -142,3 +142,29 @@ def test_split_needs_room_for_every_part(loaded, train_days, valid_days):
     table = pd.DataFrame({"transaction_id": [], "timestamp": []})
     with pytest.raises(ValueError):
         time_split(table, PARAMS.start, PARAMS.days, train_days, valid_days)
+
+
+def _days_table(days: int, start: str = "2026-01-01") -> pd.DataFrame:
+    """Two transactions a day at 06:00 and 18:00 - enough to see where each day goes."""
+    times = [
+        pd.Timestamp(start, tz="UTC") + pd.Timedelta(days=d, hours=h)
+        for d in range(days)
+        for h in (6, 18)
+    ]
+    return pd.DataFrame(
+        {"transaction_id": [f"T{i}" for i in range(len(times))], "timestamp": times}
+    )
+
+
+def test_skip_days_leaves_the_first_days_out_of_every_part():
+    train, valid, test = time_split(_days_table(7), "2026-01-01", 7, 2, 1, skip_days=3)
+    assert sorted(set(train["day"])) == [4, 5]  # days 1-3 (before the drift) are skipped
+    assert sorted(set(valid["day"])) == [6]
+    assert sorted(set(test["day"])) == [7]
+    assert len(train) + len(valid) + len(test) == 2 * 4
+
+
+@pytest.mark.parametrize("skip_days", [4, 5, -1])
+def test_skip_days_must_leave_room_for_every_part(skip_days):
+    with pytest.raises(ValueError):
+        time_split(_days_table(7), "2026-01-01", 7, 2, 1, skip_days=skip_days)
