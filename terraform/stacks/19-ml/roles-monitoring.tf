@@ -101,8 +101,8 @@ data "aws_iam_policy_document" "drift_scheduler" {
   }
 
   statement {
-    sid       = "HandOverTaskRoles"
-    actions   = ["iam:PassRole"]
+    sid     = "HandOverTaskRoles"
+    actions = ["iam:PassRole"]
     resources = [
       aws_iam_role.ecs_task_execution.arn,
       aws_iam_role.drift_check.arn,
