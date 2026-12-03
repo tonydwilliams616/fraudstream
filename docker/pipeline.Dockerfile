@@ -13,6 +13,9 @@
 #     outputs. The container runs as a short batch job with no inbound network,
 #     inside SageMaker, under the pipeline's own IAM role - not a long-running
 #     service - which is why this is an accepted trade-off here.
+#   - Also runs as ECS tasks (the hourly drift check and the retrain check), as
+#     uid 10001 with a read-only root filesystem and a /tmp scratch volume -
+#     see the VOLUME note below.
 # Same as the app images: Debian 13 (trixie) with the latest OS security patches,
 #   two-stage build, Trivy-scanned in CI before it can be pushed.
 # -----------------------------------------------------------------------------
@@ -34,5 +37,15 @@ RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /install /usr/local
+
+# The ECS tasks that use this image run as uid 10001 with a read-only root
+# filesystem; ECS mounts a scratch volume at /tmp. Declaring it a VOLUME makes
+# Fargate copy the image's /tmp - including its world-writable 1777
+# permissions - into that volume. Without it the volume is root-owned 0755,
+# and the retrain check can't create the temporary folder it builds live/vN in
+# ("No usable temporary directory found"). The app images do the same.
+# SageMaker steps run as root and write under /opt/ml/processing, so they're
+# unaffected.
+VOLUME ["/tmp"]
 
 ENTRYPOINT ["python", "-m", "fraudstream.pipeline"]
