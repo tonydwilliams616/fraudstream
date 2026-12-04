@@ -38,6 +38,7 @@ from fraudstream.retrain import plan
 log = logging.getLogger("fraudstream.retrain")
 
 VISIBILITY_SECONDS = 900  # hidden from other readers while this run works on them
+REPLAY_GAP = pd.Timedelta(hours=1)  # simulated time; a newest file further behind = a replay
 
 
 # --- the request queue ------------------------------------------------------------------
@@ -93,12 +94,34 @@ def seen_from(s3, bucket: str, window: datetime, prefix: str = "scored") -> pd.T
     return _timestamps(s3, bucket, keys[0]).min()  # file names start with the time written
 
 
-def session_cutoff(s3, bucket: str, day: date, prefix: str = "scored") -> pd.Timestamp:
-    """Simulated time of the newest transaction in the session so far."""
+def session_cutoff(s3, bucket: str, day: date, prefix: str = "scored") -> tuple[pd.Timestamp, bool]:
+    """How far the session has got in simulated time, and whether a replay was seen.
+
+    The cutoff is the LATEST simulated time in ANY archive file of the session -
+    a watermark that never goes backwards. Not the newest file's time: a
+    restarted simulator replays the day from simulated midnight, so after a
+    restart the newest files hold EARLY times, and the session would look as if
+    it had barely started. The replayed copies themselves are harmless: they
+    reuse the original transaction IDs, and the builder keeps the first copy.
+    Returns (cutoff, replay_detected): replay_detected is True when the newest
+    file is more than REPLAY_GAP behind the cutoff - the clock went backwards.
+    """
     keys = sorted(_keys(s3, bucket, f"{prefix}/dt={day:%Y-%m-%d}/"))  # hour=HH/<time>-...
     if not keys:
         raise LookupError(f"no archive files for the session {day}")
-    return _timestamps(s3, bucket, keys[-1]).max()
+    latest = [_timestamps(s3, bucket, key).max() for key in keys]
+    cutoff, newest = max(latest), latest[-1]
+    replayed = newest < cutoff - REPLAY_GAP
+    if replayed:
+        log.warning(
+            "simulated clock went backwards: newest archive file is at %s, the session "
+            "reached %s - the simulator probably restarted and is replaying the day; "
+            "keeping %s as the cutoff",
+            newest.isoformat(),
+            cutoff.isoformat(),
+            cutoff.isoformat(),
+        )
+    return cutoff, replayed
 
 
 # --- the datasets bucket and the pipeline ------------------------------------------------
@@ -155,7 +178,7 @@ def run(
     window = plan.drift_window(alarm_at)
     session = window.date()
     seen = seen_from(s3, scored_bucket, window)
-    cutoff = session_cutoff(s3, scored_bucket, session)
+    cutoff, replayed = session_cutoff(s3, scored_bucket, session)
     ready = plan.readiness(seen, cutoff, train_days, valid_days)
     summary = {
         "requests": len(requests),
@@ -164,6 +187,7 @@ def run(
         "session": f"{session}",
         "drift_seen_from": seen.isoformat(),
         "cutoff": cutoff.isoformat(),
+        "replay_detected": replayed,
         **{f"readiness_{k}": v for k, v in ready.as_dict().items()},
     }
     if not ready.ready:

@@ -6,7 +6,8 @@ What: plan.py's decisions (reading the alarm event, the drift window, the first
       request does nothing; an unready request waits and goes back on the queue;
       a busy pipeline waits; a ready request builds live/vN, starts the pipeline
       with the right parameters and deletes the request; --dry-run starts
-      nothing; junk messages are dropped.
+      nothing; junk messages are dropped; a restarted simulator replaying the
+      day doesn't move the cut-off backwards, and is reported.
 Why:  the retrain check runs unattended and spends money when it acts, so the
       "when" and the "only once" are tested here rather than in a live session.
 """
@@ -214,6 +215,7 @@ def test_ready_builds_starts_once_and_closes_every_request():
     result = check(sqs, FakeS3(archive("2026-12-14T02:00:00+00:00")), sagemaker, build)
 
     assert result["action"] == "started"
+    assert result["replay_detected"] is False
     assert result["drift_window"] == "2026-12-05 16:00"  # from the EARLIER alarm
     (args,) = build.calls
     assert (args.date, args.version, args.cutoff) == (
@@ -232,6 +234,26 @@ def test_ready_builds_starts_once_and_closes_every_request():
         "SkipDays": "2",  # 5 and 6 Dec come before the first whole post-drift day
     }
     assert sorted(sqs.deleted) == ["r0", "r1"] and not sqs.put_back
+
+
+def test_a_replay_does_not_move_the_cutoff_backwards(caplog):
+    # The simulator restarted at 20:00 and is replaying the day from simulated
+    # midnight: the NEWEST file holds early times. The session still reached
+    # 14 Dec 02:00, so the retrain is ready - and the replay is reported.
+    files = archive("2026-12-14T02:00:00+00:00")
+    files[f"{SESSION}/hour=20/200500-c1.jsonl.gz"] = [
+        "2026-12-05T00:00:16+00:00",
+        "2026-12-05T01:30:00+00:00",
+    ]
+    sqs, sagemaker, build = FakeSQS([alarm_event()]), FakeSageMaker(), FakeBuild()
+    with caplog.at_level("WARNING", logger="fraudstream.retrain"):
+        result = check(sqs, FakeS3(files), sagemaker, build)
+
+    assert result["action"] == "started"
+    assert result["cutoff"] == "2026-12-14T02:00:00+00:00"  # not 5 Dec 01:30
+    assert result["replay_detected"] is True
+    assert build.calls[0].cutoff == "2026-12-14T02:00:00+00:00"
+    assert "clock went backwards" in caplog.text
 
 
 def test_dry_run_starts_nothing_and_keeps_the_request():
