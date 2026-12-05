@@ -1,7 +1,7 @@
 # -----------------------------------------------------------------------------
 # bootstrap/outputs.tf - values the rest of the setup needs.
 #
-# What: the state bucket name and the three role ARNs.
+# What: the state bucket name and the GitHub role ARNs.
 # Why:  scripts/setup-github.sh reads these outputs and stores the role ARNs as
 #       GitHub repository variables, so the workflows can assume the roles.
 #       Role ARNs aren't secret (they're useless without a matching OIDC token),
@@ -30,4 +30,9 @@ output "github_ecr_push_role_arn" {
 output "github_pipeline_role_arn" {
   description = "Role for upserting and starting the training pipeline from main - GitHub variable AWS_PIPELINE_ROLE_ARN."
   value       = aws_iam_role.github_pipeline.arn
+}
+
+output "github_promote_role_arn" {
+  description = "Role for reading an approved model package and its evaluation from main (promotion PRs) - GitHub variable AWS_PROMOTE_ROLE_ARN."
+  value       = aws_iam_role.github_promote.arn
 }

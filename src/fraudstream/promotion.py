@@ -6,8 +6,15 @@ What:
       terraform/stacks/40-serving/model.auto.tfvars to serve it (with a comment
       saying what it is and why it can be trusted) and keeps the version it
       replaces as previous_model_package_arn - the last-known-good that a canary
-      rollback returns to. You then commit it and open a PR - the promotion IS
-      that PR.
+      rollback returns to. The promotion IS the PR that commits it: the
+      "Promote model" workflow (promote-model.yml) runs this, then opens that
+      PR, when a version is approved; you can also run it by hand.
+  python -m fraudstream.promotion pr-body --version 9
+      checks the version is Approved and prints the promotion PR's description:
+      what it replaces, the run, commit and dataset it came from, and the
+      evaluation gate's evidence (challenger vs champion on the same days, read
+      from the run's evaluation.json). The "Promote model" workflow uses it, so
+      the PR carries the evidence for the reviewer. Changes no files.
   python -m fraudstream.promotion check
       reads the version in model.auto.tfvars and exits 1 unless it is Approved.
       The deploy workflow runs this on the PR's plan and again right before it
@@ -30,6 +37,7 @@ Light on purpose: only the standard library plus boto3 (imported when needed),
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -46,6 +54,9 @@ _ARN = re.compile(
 
 class NotApproved(Exception):
     """The model package may not be deployed."""
+
+
+EVALUATION_KEY = "models/fraud-pipeline/runs/{run_id}/evaluation/evaluation.json"
 
 
 class NotServing(Exception):
@@ -129,6 +140,88 @@ def render(package: dict, previous_arn: str = "") -> str:
     )
 
 
+# --- the promotion PR's description ----------------------------------------------------
+def evaluation_location(package: dict) -> tuple[str, str]:
+    """(bucket, key) of the evaluation.json written by the run that made this package."""
+    run_id = package.get("CustomerMetadataProperties", {}).get("run_id")
+    if not run_id:
+        raise ValueError(f"{package['ModelPackageArn']} has no run_id - not made by the pipeline")
+    account = parse_arn(package["ModelPackageArn"])["account"]
+    return f"fs-artefacts-{account}", EVALUATION_KEY.format(run_id=run_id)
+
+
+def _metric(part: dict, name: str, digits: int = 4) -> str:
+    value = (part or {}).get(name)
+    return "n/a" if value is None else f"{value:.{digits}f}"
+
+
+def render_pr_body(package: dict, evaluation: dict, current_arn: str) -> str:
+    """Markdown for the promotion PR: what changes, and the gate's evidence."""
+    props = package.get("CustomerMetadataProperties", {})
+    version = package["ModelPackageVersion"]
+    current = parse_arn(current_arn)["version"]
+    challenger = evaluation.get("challenger", {})
+    champion = evaluation.get("champion") or {}
+    champion_name = f"Champion (v{champion['version']})" if champion.get("version") else "Champion"
+    gate = evaluation.get("gate", {})
+    rows = [
+        ("PR-AUC", "pr_auc", 4),
+        ("Recall at the alert threshold", "recall", 4),
+        ("Precision at the alert threshold", "precision", 4),
+        ("Alerts per day", "alerts_per_day", 1),
+        ("Alert threshold", "threshold", 4),
+    ]
+    lines = [
+        f"Promotes **{GROUP} v{version}** to the endpoint, replacing v{current}.",
+        "",
+        f"- Registry status: **{package['ModelApprovalStatus']}**"
+        + (f": {package['ApprovalDescription']}" if package.get("ApprovalDescription") else ""),
+        (
+            f"- Pipeline run `{props.get('run_id', '?')}`,"
+            f" commit `{props.get('git_commit', '?')[:12]}`,"
+            f" dataset `{props.get('dataset', '?')}`"
+        ),
+        "",
+        "### Evaluation gate: both models on the same validation and test days",
+        "",
+        f"| | Challenger (v{version}) | {champion_name} |",
+        "|---|---|---|",
+        *(
+            f"| {label} | {_metric(challenger, key, d)} | {_metric(champion, key, d)} |"
+            for label, key, d in rows
+        ),
+        "",
+        f"Gate: **{'passed' if gate.get('passed') else 'NOT passed'}**",
+        "",
+        "| Check | Value | Required | Passed |",
+        "|---|---|---|---|",
+        *(
+            f"| {c['check']} | {c['value']} | {c['required']} | {'yes' if c['passed'] else 'no'} |"
+            for c in gate.get("checks", [])
+        ),
+        "",
+        "### What merging does",
+        "",
+        (
+            f"- The deploy applies 40-serving: v{version} rolls out as a canary, and"
+            f" v{current} is kept as last-known-good for an automatic rollback."
+        ),
+        "- Merge only while the stack is up; otherwise leave this PR open.",
+        "- Rolling back later: revert this commit.",
+        "",
+        "Opened by the Promote model workflow after the version was approved in the registry.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def pr_body(sagemaker, s3, arn: str, current_arn: str) -> str:
+    """The PR description for promoting an Approved package (raises NotApproved)."""
+    package = check(sagemaker, arn)
+    bucket, key = evaluation_location(package)
+    evaluation = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+    return render_pr_body(package, evaluation, current_arn)
+
+
 # --- the registry --------------------------------------------------------------------
 def check(sagemaker, arn: str) -> dict:
     """Describe the package; raise NotApproved unless it may be deployed."""
@@ -193,23 +286,39 @@ def parse(argv):
     sub = p.add_subparsers(dest="command", required=True)
     pr = sub.add_parser("promote", help="point model.auto.tfvars at an Approved version")
     pr.add_argument("--version", type=int, required=True)
+    pb = sub.add_parser("pr-body", help="print the promotion PR's description for a version")
+    pb.add_argument("--version", type=int, required=True)
     ck = sub.add_parser("check", help="exit 1 unless the deployed version is Approved")
     vf = sub.add_parser("verify", help="exit 1 unless the endpoint serves the version in the file")
     vf.add_argument("--endpoint", default="fs-fraud")
-    for parser in (pr, ck, vf):
+    for parser in (pr, pb, ck, vf):
         parser.add_argument("--file", type=Path, default=TFVARS)
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None, sagemaker=None) -> int:
+def main(argv: list[str] | None = None, sagemaker=None, s3=None) -> int:
     args = parse(sys.argv[1:] if argv is None else argv)
     text = args.file.read_text()
     current, previous = read_arn(text), read_previous(text)
-    target = with_version(current, args.version) if args.command == "promote" else current
+    target = (
+        with_version(current, args.version) if args.command in ("promote", "pr-body") else current
+    )
     if sagemaker is None:
         import boto3
 
         sagemaker = boto3.client("sagemaker", region_name=parse_arn(target)["region"])
+
+    if args.command == "pr-body":
+        if s3 is None:
+            import boto3
+
+            s3 = boto3.client("s3", region_name=parse_arn(target)["region"])
+        try:
+            print(pr_body(sagemaker, s3, target, current), end="")
+        except NotApproved as err:
+            print(f"REFUSED: {err}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.command == "verify":
         try:
