@@ -1,0 +1,120 @@
+# -----------------------------------------------------------------------------
+# promote-model.yml - an approved model version becomes a promotion PR.
+#
+# What: given a version of fs-fraud-detection, runs
+#         python -m fraudstream.promotion pr-body  -> the PR description: what it
+#            replaces and the evaluation gate's evidence (challenger vs champion
+#            on the same days, from the run's evaluation.json)
+#         python -m fraudstream.promotion promote  -> rewrites model.auto.tfvars
+#       Both refuse a version that isn't Approved in the registry. Then it pushes
+#       the change to a branch promote/v<N> and opens the PR.
+# When: 1. a model is approved: EventBridge calls GitHub's repository_dispatch
+#          with event type "model-approved" and the version (Phase 6g-2);
+#       2. by hand: Run workflow, with the version.
+# Then: the PR runs the usual checks (the 40-serving plan, and the "is it
+#       Approved?" check). A person reviews and merges it while the stack is up;
+#       the deploy rolls the model out as a canary. Nothing here deploys.
+# Auth: AWS - fs-github-promote (bootstrap), trusted only for runs on main and
+#       read-only: describe model packages, read evaluation.json.
+#       GitHub - the PROMOTION_TOKEN secret (fine-grained, this repo, Contents +
+#       Pull requests). A PR opened with the workflow's own GITHUB_TOKEN would
+#       not trigger the PR's checks (GitHub's guard against workflow loops), so
+#       it could never be merged.
+# Cost: a minute of GitHub Actions; no AWS cost.
+# -----------------------------------------------------------------------------
+name: Promote model
+
+on:
+  repository_dispatch:
+    types: [model-approved]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "fs-fraud-detection version to promote (must be Approved)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-model # one promotion at a time
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: open promotion PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # to assume fs-github-promote
+    steps:
+      - name: Which version
+        id: pick
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          PAYLOAD_VERSION: ${{ github.event.client_payload.version }}
+        run: |
+          version="${INPUT_VERSION:-$PAYLOAD_VERSION}"
+          if ! [[ "$version" =~ ^[0-9]+$ ]]; then
+            echo "::error::version must be a whole number, got '$version'"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          token: ${{ secrets.PROMOTION_TOKEN }} # so the push and the PR trigger the checks
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install "boto3>=1.35" # promotion.py needs only the standard library + boto3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_PROMOTE_ROLE_ARN }}
+          role-session-name: gha-promote-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Check approval, write the PR description and model.auto.tfvars
+        id: promote
+        env:
+          VERSION: ${{ steps.pick.outputs.version }}
+          PYTHONPATH: src
+        run: |
+          python -m fraudstream.promotion pr-body --version "$VERSION" > "$RUNNER_TEMP/body.md"
+          python -m fraudstream.promotion promote --version "$VERSION"
+          if git diff --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "fs-fraud-detection v$VERSION is already the deployed version - no PR." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open the promotion PR
+        if: steps.promote.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.pick.outputs.version }}
+          GH_TOKEN: ${{ secrets.PROMOTION_TOKEN }}
+        run: |
+          branch="promote/v$VERSION"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "::error::branch $branch already exists - a promotion PR for v$VERSION is probably open"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add terraform/stacks/40-serving/model.auto.tfvars
+          git commit -m "Promote fs-fraud-detection v$VERSION"
+          git push origin "$branch"
+          url=$(gh pr create --base main --head "$branch" \
+            --title "Promote fs-fraud-detection v$VERSION" \
+            --body-file "$RUNNER_TEMP/body.md")
+          echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"

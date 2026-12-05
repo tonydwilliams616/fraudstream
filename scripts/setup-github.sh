@@ -5,11 +5,18 @@
 #
 # What it sets on tonydwilliams616/fraudstream:
 #   1. Repository VARIABLES  AWS_REGION, AWS_PLAN_ROLE_ARN, AWS_APPLY_ROLE_ARN,
-#                            AWS_ECR_PUSH_ROLE_ARN, AWS_PIPELINE_ROLE_ARN
-#                            (read from bootstrap outputs);
+#                            AWS_ECR_PUSH_ROLE_ARN, AWS_PIPELINE_ROLE_ARN,
+#                            AWS_PROMOTE_ROLE_ARN (read from bootstrap outputs);
 #                            GRAFANA_ADMIN_USER_IDS (prompted; IAM Identity
 #                            Center user IDs as a JSON list, for 20-observability)
-#   2. Repository SECRET     ALERT_EMAIL (prompted; becomes TF_VAR_alert_email)
+#   2. Repository SECRETS    ALERT_EMAIL (prompted; becomes TF_VAR_alert_email)
+#                            PROMOTION_TOKEN (prompted, hidden; a fine-grained
+#                            personal access token for this repo only, with
+#                            Contents + Pull requests read/write - the "Promote
+#                            model" workflow pushes the promotion branch and
+#                            opens the PR with it. A PR opened with the
+#                            workflow's own GITHUB_TOKEN would not trigger the
+#                            plan and required checks, so it could never merge)
 #   3. ENVIRONMENTS          production - you must approve every apply;
 #                                         deployable from main only
 #                            teardown   - no approval (the nightly destroy
@@ -42,6 +49,7 @@ PLAN_ROLE=$(out github_plan_role_arn)
 APPLY_ROLE=$(out github_apply_role_arn)
 ECR_ROLE=$(out github_ecr_push_role_arn)
 PIPELINE_ROLE=$(out github_pipeline_role_arn)
+PROMOTE_ROLE=$(out github_promote_role_arn)
 
 echo "==> 1. Repository variables"
 gh variable set AWS_REGION            --repo "$REPO" --body "$REGION"
@@ -49,6 +57,7 @@ gh variable set AWS_PLAN_ROLE_ARN     --repo "$REPO" --body "$PLAN_ROLE"
 gh variable set AWS_APPLY_ROLE_ARN    --repo "$REPO" --body "$APPLY_ROLE"
 gh variable set AWS_ECR_PUSH_ROLE_ARN --repo "$REPO" --body "$ECR_ROLE"
 gh variable set AWS_PIPELINE_ROLE_ARN --repo "$REPO" --body "$PIPELINE_ROLE"
+gh variable set AWS_PROMOTE_ROLE_ARN  --repo "$REPO" --body "$PROMOTE_ROLE"
 if ! gh variable list --repo "$REPO" | grep -q '^GRAFANA_ADMIN_USER_IDS'; then
   read -r -p "IAM Identity Center user ID of the Grafana admin: " grafana_id
   gh variable set GRAFANA_ADMIN_USER_IDS --repo "$REPO" --body "[\"$grafana_id\"]"
@@ -63,6 +72,19 @@ fi
 if [[ "$ans" =~ ^[Yy]$ ]]; then
   read -r -p "Alert email address: " email
   gh secret set ALERT_EMAIL --repo "$REPO" --body "$email"
+fi
+
+echo "==> 2b. Secret PROMOTION_TOKEN (opens promotion PRs)"
+if gh secret list --repo "$REPO" | grep -q '^PROMOTION_TOKEN'; then
+  read -r -p "PROMOTION_TOKEN already set. Replace it (e.g. it expired)? [y/N] " ans
+else
+  ans=y
+fi
+if [[ "$ans" =~ ^[Yy]$ ]]; then
+  read -r -s -p "Fine-grained token (input hidden): " token
+  echo
+  gh secret set PROMOTION_TOKEN --repo "$REPO" --body "$token"
+  unset token
 fi
 
 echo "==> 3. Environments"
