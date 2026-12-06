@@ -1,13 +1,15 @@
 # -----------------------------------------------------------------------------
 # bootstrap/github-oidc.tf - lets GitHub Actions use AWS without stored keys.
 #
-# What: the GitHub OIDC identity provider plus four roles, each trusted only
+# What: the GitHub OIDC identity provider plus five roles, each trusted only
 #       from one kind of workflow run:
 #         plan     - pull requests            -> read-only + state read/lock
 #         apply    - "production"/"teardown"   -> admin (apply and nightly destroy)
 #                    GitHub environments
 #         ecr-push - pushes to main           -> push images to fs/* repos only
 #         pipeline - runs on main             -> upsert/start the training pipeline
+#         promote  - runs on main             -> read model packages and their
+#                                                evaluation.json (promotion PRs)
 # Why:  short-lived credentials per run instead of long-lived access keys in
 #       GitHub secrets. The trust policy's "sub" condition decides WHICH runs
 #       get WHICH role, so a pull request (which anyone could open on a public
@@ -317,4 +319,43 @@ resource "aws_iam_role_policy" "github_pipeline" {
   name   = "pipeline"
   role   = aws_iam_role.github_pipeline.id
   policy = data.aws_iam_policy_document.github_pipeline.json
+}
+
+# -----------------------------------------------------------------------------
+# PROMOTE role (Phase 6g) - assumable only from workflow runs on main. The
+# "Promote model" workflow uses it when a model version is approved: confirm the
+# version is Approved in the fs-fraud-detection group and read the evaluation
+# evidence its pipeline run wrote, to put in the promotion PR. Read-only: it
+# can't approve, register or deploy anything. Opening the PR itself uses a
+# GitHub token, not AWS.
+# -----------------------------------------------------------------------------
+locals {
+  model_group_arn = "arn:aws:sagemaker:${var.aws_region}:${data.aws_caller_identity.current.account_id}:model-package/${var.project_name}-fraud-detection/*"
+}
+
+resource "aws_iam_role" "github_promote" {
+  name                 = "${var.project_name}-github-promote"
+  description          = "Assumed by GitHub Actions on main to read an approved model package and its evaluation for a promotion PR"
+  assume_role_policy   = data.aws_iam_policy_document.github_pipeline_trust.json # same trust: runs on main only
+  max_session_duration = 3600
+}
+
+data "aws_iam_policy_document" "github_promote" {
+  statement {
+    sid       = "ReadModelPackages"
+    actions   = ["sagemaker:DescribeModelPackage"]
+    resources = [local.model_group_arn]
+  }
+
+  statement {
+    sid       = "ReadEvaluationEvidence"
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::${local.artefacts_bucket}/models/fraud-pipeline/runs/*/evaluation/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "github_promote" {
+  name   = "promote"
+  role   = aws_iam_role.github_promote.id
+  policy = data.aws_iam_policy_document.github_promote.json
 }

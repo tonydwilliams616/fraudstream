@@ -7,16 +7,28 @@ What: reading and rewriting model.auto.tfvars (round trip, exactly one ARN), the
       an unapproved one, and verify exits 1 whenever the live endpoint isn't
       serving the version in the file (rolled back, left on deleted objects, or
       still updating). promote keeps the replaced version as last-known-good,
-      and verify says plainly when a rollout was rolled back to it.
+      and verify says plainly when a rollout was rolled back to it. pr-body
+      writes the promotion PR's description from the run's evaluation.json, and
+      refuses an unapproved version.
 Why:  this is the guard between "a model passed the gate" and "customers are
       scored by it". A bug here would let an unreviewed model into production.
 """
 
+import io
+import json
 from datetime import UTC, datetime
 
 import pytest
 
-from fraudstream.promotion import NotApproved, check, main, parse_arn, read_arn, render
+from fraudstream.promotion import (
+    NotApproved,
+    check,
+    evaluation_location,
+    main,
+    parse_arn,
+    read_arn,
+    render,
+)
 
 ARN1 = "arn:aws:sagemaker:us-east-1:123456789012:model-package/fs-fraud-detection/1"
 ARN2 = ARN1[:-1] + "2"
@@ -157,3 +169,82 @@ def test_verify_names_a_rollback_to_last_known_good(tmp_path, capsys):
     path.write_text(f'model_package_arn = "{ARN2}"\nprevious_model_package_arn = "{ARN1}"\n')
     assert main(["verify", "--file", str(path)], FakeEndpoint(ARN1)) == 1
     assert "ROLLED BACK" in capsys.readouterr().out
+
+
+EVALUATION = {
+    "run_id": "run-x",
+    "challenger": {
+        "pr_auc": 0.6975,
+        "recall": 0.7374,
+        "precision": 0.6562,
+        "alerts_per_day": 111.2,
+        "threshold": 0.519453,
+    },
+    "champion": {
+        "version": 1,
+        "pr_auc": 0.605,
+        "recall": 0.6162,
+        "precision": 0.5459,
+        "alerts_per_day": 111.8,
+        "threshold": 0.942419,
+    },
+    "gate": {
+        "passed": True,
+        "checks": [
+            {"check": "pr_auc vs champion", "value": 0.6975, "required": 0.585, "passed": True}
+        ],
+    },
+}
+
+
+class FakeS3:
+    def __init__(self, objects):
+        self.objects = objects  # (bucket, key) -> dict
+        self.read = []
+
+    def get_object(self, Bucket, Key):
+        self.read.append((Bucket, Key))
+        return {"Body": io.BytesIO(json.dumps(self.objects[(Bucket, Key)]).encode())}
+
+
+def test_evaluation_is_read_from_the_run_that_made_the_package():
+    package = FakeRegistry({2: "Approved"}).describe_model_package(ARN2)
+    assert evaluation_location(package) == (
+        "fs-artefacts-123456789012",
+        "models/fraud-pipeline/runs/run-x/evaluation/evaluation.json",
+    )
+
+
+def test_pr_body_carries_the_gate_evidence(tmp_path, capsys):
+    s3 = FakeS3(
+        {
+            evaluation_location(
+                FakeRegistry({2: "Approved"}).describe_model_package(ARN2)
+            ): EVALUATION
+        }
+    )
+    path = tfvars(tmp_path)
+    code = main(
+        ["pr-body", "--version", "2", "--file", str(path)], FakeRegistry({2: "Approved"}), s3
+    )
+    body = capsys.readouterr().out
+
+    assert code == 0
+    assert "Promotes **fs-fraud-detection v2** to the endpoint, replacing v1." in body
+    assert "| PR-AUC | 0.6975 | 0.6050 |" in body
+    assert "| Challenger (v2) | Champion (v1) |" in body
+    assert "Gate: **passed**" in body
+    assert "| pr_auc vs champion | 0.6975 | 0.585 | yes |" in body
+    assert path.read_text() == f'# header\nmodel_package_arn = "{ARN1}"\n'  # file untouched
+
+
+def test_pr_body_refuses_an_unapproved_version(tmp_path, capsys):
+    s3 = FakeS3({})
+    code = main(
+        ["pr-body", "--version", "2", "--file", str(tfvars(tmp_path))],
+        FakeRegistry({2: "PendingManualApproval"}),
+        s3,
+    )
+    assert code == 1
+    assert "REFUSED" in capsys.readouterr().err
+    assert not s3.read  # never even looked for the evidence
