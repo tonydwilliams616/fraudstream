@@ -51,3 +51,9 @@ variable "xgboost_image_account" {
   type        = string
   default     = "683313688378"
 }
+
+variable "github_repository" {
+  description = "owner/name of the GitHub repository whose \"Promote model\" workflow a model approval starts (promotion.tf)."
+  type        = string
+  default     = "tonydwilliams616/fraudstream"
+}
