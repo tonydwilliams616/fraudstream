@@ -18,6 +18,15 @@
 #       still running. Because fraudstream-dev is a dedicated account, the sweep
 #       can safely act on everything in the account - another benefit of one
 #       account per workload.
+# Late runs: GitHub doesn't guarantee scheduled runs start on time - when it's
+#       busy they can start hours late. On 7 Dec 2026 the 01:47 run started
+#       about 8 hours late, queued behind a morning rebuild on the state lock,
+#       and destroyed the fresh stack the moment the rebuild finished. So a
+#       SCHEDULED run that starts more than LATE_AFTER_MINUTES after its slot,
+#       AND finds a Terraform Deploy run started since that slot, cancels
+#       itself: someone is working, and they tear down by hand. A late run with
+#       no deploy since the slot still destroys - the stack was forgotten, and
+#       that is what the safety net is for. Manual runs are never skipped.
 # RULE: a new hourly-billed resource goes into an ephemeral stack, and that
 #       stack goes into EPHEMERAL_STACKS below, in the same PR.
 # -----------------------------------------------------------------------------
@@ -49,6 +58,10 @@ env:
   # Destroyed in exactly this order (reverse of dependencies). Stacks without
   # code yet are skipped. Keep the plan's section 7 (teardown table) in step.
   EPHEMERAL_STACKS: "40-serving 35-apps 30-streaming 15-nat"
+  # The schedule's slot (keep in step with the cron above) and how late a
+  # scheduled run may start before it checks for a session in progress.
+  SCHEDULE_SLOT_UTC: "01:47"
+  LATE_AFTER_MINUTES: "180"
 
 jobs:
   destroy:
@@ -61,11 +74,44 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: write # read deploy runs, and cancel this run if it's late (see header)
     # Same lock as the deploy workflow's apply job
     concurrency:
       group: terraform-state
       cancel-in-progress: false
     steps:
+      # Runs AFTER this job has the state lock, so it also catches a run that
+      # started on time but waited behind a long rebuild.
+      - name: Late scheduled run while someone is working? Then stand down
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          slot=$(date -u -d "today $SCHEDULE_SLOT_UTC" +%s)
+          now=$(date -u +%s)
+          late=$(( (now - slot) / 60 ))
+          echo "Scheduled for $SCHEDULE_SLOT_UTC UTC; starting $late minutes after it."
+          if (( late <= LATE_AFTER_MINUTES )); then
+            exit 0
+          fi
+          since=$(date -u -d "@$slot" +%Y-%m-%dT%H:%M:%SZ)
+          deploys=$(gh api "repos/$REPO/actions/workflows/terraform-deploy.yml/runs?created=>=$since&per_page=1" --jq '.total_count')
+          if (( deploys == 0 )); then
+            echo "Late, but no Terraform Deploy since $since: the stack was forgotten - destroying."
+            exit 0
+          fi
+          {
+            echo "## Teardown skipped"
+            echo "This scheduled run started $late minutes after its $SCHEDULE_SLOT_UTC UTC slot,"
+            echo "and $deploys Terraform Deploy run(s) started since then: a session is in progress."
+            echo "Tear down by hand when it ends (Run workflow, type destroy)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::Late scheduled teardown skipped: a session is in progress"
+          gh run cancel "$RUN_ID" --repo "$REPO"
+          sleep 300 # cancellation takes a few seconds; never fall through to the destroy
+
       - uses: actions/checkout@v7
 
       - uses: aws-actions/configure-aws-credentials@v6
