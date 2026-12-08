@@ -100,3 +100,8 @@ output "pipeline_s3_prefix" {
   description = "Where pipeline runs and code live in the artefacts bucket."
   value       = local.pipeline_prefix
 }
+
+output "champion_parameter_name" {
+  description = "SSM parameter the deploy writes with the model package it verified as serving (the pipeline's champion)."
+  value       = aws_ssm_parameter.champion.name
+}

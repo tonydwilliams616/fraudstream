@@ -82,6 +82,7 @@ def main(argv: list[str] | None = None, clients=None) -> int:
         clients = {
             "sagemaker": boto3.client("sagemaker", region_name=args.region),
             "s3": boto3.client("s3", region_name=args.region),
+            "ssm": boto3.client("ssm", region_name=args.region),  # which model is deployed
         }
 
     if args.step == "evaluate":
@@ -89,7 +90,7 @@ def main(argv: list[str] | None = None, clients=None) -> int:
         champion = (
             None
             if args.no_champion
-            else load_champion(clients["sagemaker"], clients["s3"], args.group)
+            else load_champion(clients["sagemaker"], clients["s3"], args.group, clients.get("ssm"))
         )
         params = {
             k: v

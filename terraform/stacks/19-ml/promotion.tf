@@ -20,12 +20,29 @@
 # Re-sends: the event fires on any change to a package that is Approved (an
 #       edited description, say). The workflow copes: an already-deployed
 #       version means no PR, and an existing promote/v<N> branch fails clearly.
-# Cost: the connection's Secrets Manager secret, ~$0.40 a month; the rule and
-#       API calls are effectively free. PERSISTENT: approvals can happen on
-#       days the stack is down.
+# The champion (6h): after a deploy, `promotion verify --record-champion`
+#       writes the version really serving to the SSM parameter below. The
+#       training pipeline compares challengers with THAT model, not just the
+#       newest Approved one (approved is not the same as in production).
+#       Terraform creates it as "unset" and ignores its value from then on.
+# Cost: the connection's Secrets Manager secret, ~$0.40 a month; the rule,
+#       API calls and the parameter are effectively free. PERSISTENT:
+#       approvals can happen on days the stack is down.
 # -----------------------------------------------------------------------------
 locals {
   github_dispatch_url = "https://api.github.com/repos/${var.github_repository}/dispatches"
+}
+
+resource "aws_ssm_parameter" "champion" {
+  #checkov:skip=CKV2_AWS_34:Holds a model package ARN, not a secret - a SecureString would only add a KMS dependency
+  name        = "/${local.name}/model/champion"
+  description = "Model package ARN the deploy last verified as serving: the champion challengers are compared with"
+  type        = "String"
+  value       = "unset" # the deploy writes the real value
+
+  lifecycle {
+    ignore_changes = [value] # written by the deploy workflow, not by Terraform
+  }
 }
 
 resource "aws_cloudwatch_event_connection" "github" {

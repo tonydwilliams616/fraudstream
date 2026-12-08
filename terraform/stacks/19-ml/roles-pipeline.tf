@@ -165,6 +165,12 @@ data "aws_iam_policy_document" "sagemaker_pipeline" {
       "${local.sagemaker_arn}:model-package/${aws_sagemaker_model_package_group.fraud.model_package_group_name}/*",
     ]
   }
+
+  statement {
+    sid       = "ReadDeployedChampion"
+    actions   = ["ssm:GetParameter"]
+    resources = [aws_ssm_parameter.champion.arn] # which version is in production (promotion.tf)
+  }
 }
 
 resource "aws_iam_role_policy" "sagemaker_pipeline" {

@@ -25,6 +25,9 @@ What:
       Needed because a blue/green update that SageMaker abandons or rolls back
       can still be reported by Terraform as "Modifications complete" - the
       deploy then looks green while the old model keeps serving.
+      --record-champion /fs/model/champion: once verified, records that version
+      in SSM. The training pipeline reads it, so challengers are compared with
+      the model actually in production, not just the newest Approved one.
 Why: the registry's approval and git's record of what's deployed are two separate
      facts. This keeps them in step: nothing reaches the endpoint unless a person
      approved it in the registry AND a reviewed commit put it in the file.
@@ -291,12 +294,18 @@ def parse(argv):
     ck = sub.add_parser("check", help="exit 1 unless the deployed version is Approved")
     vf = sub.add_parser("verify", help="exit 1 unless the endpoint serves the version in the file")
     vf.add_argument("--endpoint", default="fs-fraud")
+    vf.add_argument(
+        "--record-champion",
+        metavar="PARAMETER",
+        help="once verified, write the serving version's ARN to this SSM parameter - "
+        "the champion the training pipeline compares challengers with",
+    )
     for parser in (pr, pb, ck, vf):
         parser.add_argument("--file", type=Path, default=TFVARS)
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None, sagemaker=None, s3=None) -> int:
+def main(argv: list[str] | None = None, sagemaker=None, s3=None, ssm=None) -> int:
     args = parse(sys.argv[1:] if argv is None else argv)
     text = args.file.read_text()
     current, previous = read_arn(text), read_previous(text)
@@ -327,6 +336,15 @@ def main(argv: list[str] | None = None, sagemaker=None, s3=None) -> int:
             print(f"NOT SERVING: {err}")
             return 1
         print(f"OK: {args.endpoint} is serving {GROUP}/{parse_arn(target)['version']}")
+        if args.record_champion:
+            if ssm is None:
+                import boto3
+
+                ssm = boto3.client("ssm", region_name=parse_arn(target)["region"])
+            ssm.put_parameter(
+                Name=args.record_champion, Value=target, Type="String", Overwrite=True
+            )
+            print(f"Recorded {target} as the champion in {args.record_champion}")
         return 0
 
     try:

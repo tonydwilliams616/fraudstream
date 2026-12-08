@@ -9,7 +9,8 @@ What: reading and rewriting model.auto.tfvars (round trip, exactly one ARN), the
       still updating). promote keeps the replaced version as last-known-good,
       and verify says plainly when a rollout was rolled back to it. pr-body
       writes the promotion PR's description from the run's evaluation.json, and
-      refuses an unapproved version.
+      refuses an unapproved version. A successful verify can record the serving
+      version as the champion (SSM); a failed one records nothing.
 Why:  this is the guard between "a model passed the gate" and "customers are
       scored by it". A bug here would let an unreviewed model into production.
 """
@@ -128,6 +129,30 @@ class FakeEndpoint:
 def test_verify_passes_when_the_endpoint_serves_the_file(tmp_path):
     path = tfvars(tmp_path, ARN2)
     assert main(["verify", "--file", str(path)], FakeEndpoint(ARN2)) == 0
+
+
+class FakeParameters:
+    def __init__(self):
+        self.put = []
+
+    def put_parameter(self, **request):
+        self.put.append(request)
+
+
+def test_verify_records_the_serving_version_as_the_champion(tmp_path):
+    path, ssm = tfvars(tmp_path, ARN2), FakeParameters()
+    argv = ["verify", "--file", str(path), "--record-champion", "/fs/model/champion"]
+    assert main(argv, FakeEndpoint(ARN2), ssm=ssm) == 0
+    assert ssm.put == [
+        {"Name": "/fs/model/champion", "Value": ARN2, "Type": "String", "Overwrite": True}
+    ]
+
+
+def test_a_failed_verify_records_nothing(tmp_path):
+    path, ssm = tfvars(tmp_path, ARN2), FakeParameters()
+    argv = ["verify", "--file", str(path), "--record-champion", "/fs/model/champion"]
+    assert main(argv, FakeEndpoint(ARN1, failure="rolled back"), ssm=ssm) == 1
+    assert ssm.put == []  # the champion stays the model that is really serving
 
 
 def test_verify_catches_a_rollout_that_silently_stayed_on_the_old_model(tmp_path):

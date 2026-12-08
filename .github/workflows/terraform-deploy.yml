@@ -18,7 +18,9 @@
 #       isn't, and the apply checks again right before 40-serving (approval could
 #       be revoked after merge) - see src/fraudstream/promotion.py. After
 #       40-serving is applied, `promotion verify` checks the endpoint is really
-#       serving that version (a rolled-back update can still look "complete").
+#       serving that version (a rolled-back update can still look "complete"),
+#       and records it in SSM (/fs/model/champion) as the champion new
+#       challengers are compared with.
 # Plan guard: every plan is checked by src/fraudstream/deploy_guard.py, which
 #       refuses any plan that would REPLACE or DESTROY the endpoint or the MSK
 #       cluster (an outage). Red on the PR; a hard stop on apply unless the run
@@ -318,8 +320,11 @@ jobs:
             echo "::endgroup::"
             if [[ "$stack" == "terraform/stacks/40-serving" ]]; then
               # Terraform can report a blue/green update as complete even when
-              # SageMaker abandoned or rolled it back: check what's really live.
-              PYTHONPATH="$GITHUB_WORKSPACE/src" python -m fraudstream.promotion verify
+              # SageMaker abandoned or rolled it back: check what's really live,
+              # then record it as the champion the training pipeline compares
+              # challengers with (nothing is recorded if the check fails).
+              PYTHONPATH="$GITHUB_WORKSPACE/src" python -m fraudstream.promotion verify \
+                --record-champion /fs/model/champion
             fi
             echo "- ✅ \`$stack\`" >> "$GITHUB_STEP_SUMMARY"
           done

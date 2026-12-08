@@ -165,10 +165,68 @@ class FakeS3:
         return {"Body": io.BytesIO(self.objects[f"s3://{Bucket}/{Key}"])}
 
 
-def test_champion_is_the_newest_approved_package():
+class FakeSSM:
+    def __init__(self, value=None, error=None):
+        self.value, self.error = value, error
+
+    def get_parameter(self, Name):
+        if self.error:
+            raise self.error
+        return {"Parameter": {"Name": Name, "Value": self.value}}
+
+
+class Registry:
+    """Three versions: v1 deployed (Approved), v2 Approved but never deployed, v3 revoked."""
+
+    def __init__(self):
+        self.packages = {
+            f"arn:aws:sagemaker:us-east-1:1:model-package/fs-fraud-detection/{v}": {
+                "ModelPackageVersion": v,
+                "ModelApprovalStatus": status,
+                "InferenceSpecification": {"Containers": [{"ModelDataUrl": f"s3://b/v{v}.tar.gz"}]},
+            }
+            for v, status in ((1, "Approved"), (2, "Approved"), (3, "Rejected"))
+        }
+
+    def describe_model_package(self, ModelPackageName):
+        return self.packages[ModelPackageName]
+
+    def list_model_packages(self, **_):  # newest Approved first
+        return {"ModelPackageSummaryList": [{"ModelPackageArn": self.arn(2)}]}
+
+    @staticmethod
+    def arn(v):
+        return f"arn:aws:sagemaker:us-east-1:1:model-package/fs-fraud-detection/{v}"
+
+
+def test_champion_falls_back_to_the_newest_approved_package():
     assert find_champion(FakeSageMaker(), "fs-fraud-detection") is None
     found = find_champion(FakeSageMaker("s3://b/models/v1/model.tar.gz"), "fs-fraud-detection")
-    assert found == {"version": 1, "model_data_url": "s3://b/models/v1/model.tar.gz"}
+    assert found == {
+        "version": 1,
+        "model_data_url": "s3://b/models/v1/model.tar.gz",
+        "source": "newest approved",
+    }
+
+
+def test_champion_is_the_deployed_model_not_the_newest_approved():
+    # v2 is newer and Approved, but v1 is what customers are scored by.
+    found = find_champion(Registry(), "fs-fraud-detection", FakeSSM(Registry.arn(1)))
+    assert (found["version"], found["source"]) == (1, "deployed")
+
+
+@pytest.mark.parametrize(
+    "ssm",
+    [
+        FakeSSM(Registry.arn(3)),  # the deployed version's approval was revoked
+        FakeSSM("unset"),  # nothing recorded yet
+        FakeSSM(error=RuntimeError("AccessDenied")),  # can't read it: fall back, never fail
+        FakeSSM("arn:aws:sagemaker:us-east-1:1:model-package/other-group/7"),
+    ],
+)
+def test_champion_falls_back_when_production_is_unknown_or_revoked(ssm):
+    found = find_champion(Registry(), "fs-fraud-detection", ssm)
+    assert (found["version"], found["source"]) == (2, "newest approved")
 
 
 def test_registration_uses_the_evaluated_run_and_waits_for_approval(prepared, good_model, tmp_path):

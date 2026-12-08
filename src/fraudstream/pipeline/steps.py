@@ -10,7 +10,9 @@ What:
                        validation and test days, applies the gate, and writes
                        metrics.json (the same layout as Phase 1 runs), evaluation.json
                        (what the pipeline's condition step reads) and model_card.md
-  find_champion()      the newest Approved model package in the registry group
+  find_champion()      the champion: the model in production (the deploy records
+                       it in SSM, /fs/model/champion), else the newest Approved
+                       model package in the registry group
   register_challenger() registers the challenger as PendingManualApproval
 Why: each function is plain Python with files in and files out, so the same code
      runs in a SageMaker step, in CI's smoke test and in the unit tests.
@@ -124,7 +126,8 @@ def evaluate_model(
 ) -> dict:
     """Evaluate the challenger (and champion) and write metrics, evaluation and model card.
 
-    champion: {"version": int, "booster": xgb.Booster} or None if there isn't one yet.
+    champion: {"version": int, "booster": xgb.Booster, "source": str} or None if
+    there isn't one yet; source says how it was chosen ("deployed" or "newest approved").
     Returns the evaluation summary (also written as evaluation.json).
     """
     data = _read(data_dir)
@@ -149,7 +152,13 @@ def evaluate_model(
         "run_id": run_id,
         "challenger": headline(report),
         "champion": (
-            {"version": champion["version"], **headline(champion_report)} if champion else None
+            {
+                "version": champion["version"],
+                "source": champion.get("source", "unknown"),
+                **headline(champion_report),
+            }
+            if champion
+            else None
         ),
         "gate": gate,
     }
@@ -171,8 +180,44 @@ def evaluate_model(
 
 
 # --- champion and registration ---------------------------------------------------
-def find_champion(sagemaker, group: str) -> dict | None:
-    """The newest Approved package in the group: {"version", "model_data_url"}, or None."""
+CHAMPION_PARAMETER = "/fs/model/champion"  # written by the deploy after `promotion verify`
+
+
+def deployed_arn(ssm, parameter: str = CHAMPION_PARAMETER) -> str | None:
+    """The model package the deploy last verified as serving, or None if unknown."""
+    if ssm is None:
+        return None
+    try:
+        value = ssm.get_parameter(Name=parameter)["Parameter"]["Value"]
+    except Exception as err:  # noqa: BLE001 - missing, no permission, throttled: fall back
+        print(f"champion: can't read {parameter} ({type(err).__name__}); using newest Approved")
+        return None
+    return value if value.startswith("arn:aws:sagemaker:") else None
+
+
+def _champion(package: dict, source: str) -> dict:
+    return {
+        "version": int(package["ModelPackageVersion"]),
+        "model_data_url": package["InferenceSpecification"]["Containers"][0]["ModelDataUrl"],
+        "source": source,
+    }
+
+
+def find_champion(sagemaker, group: str, ssm=None) -> dict | None:
+    """The model the challenger must beat: {"version", "model_data_url", "source"} or None.
+
+    The champion is the model IN PRODUCTION - the version the deploy last verified
+    as serving - not simply the newest Approved one: a version can be approved
+    and never deployed (or not yet), and comparing against it would judge the
+    challenger against a model no customer is scored by. Falls back to the newest
+    Approved version when production is unknown, or no longer Approved.
+    """
+    arn = deployed_arn(ssm)
+    if arn and f":model-package/{group}/" in arn:
+        package = sagemaker.describe_model_package(ModelPackageName=arn)
+        if package.get("ModelApprovalStatus") == "Approved":
+            return _champion(package, "deployed")
+        print(f"champion: deployed {arn} is no longer Approved; using newest Approved")
     found = sagemaker.list_model_packages(
         ModelPackageGroupName=group,
         ModelApprovalStatus="Approved",
@@ -183,10 +228,7 @@ def find_champion(sagemaker, group: str) -> dict | None:
     if not found:
         return None
     package = sagemaker.describe_model_package(ModelPackageName=found[0]["ModelPackageArn"])
-    return {
-        "version": int(package["ModelPackageVersion"]),
-        "model_data_url": package["InferenceSpecification"]["Containers"][0]["ModelDataUrl"],
-    }
+    return _champion(package, "newest approved")
 
 
 def _split_s3(uri: str) -> tuple[str, str]:
@@ -194,16 +236,16 @@ def _split_s3(uri: str) -> tuple[str, str]:
     return bucket, key
 
 
-def load_champion(sagemaker, s3, group: str) -> dict | None:
-    """find_champion() plus its model, downloaded and loaded: {"version", "booster"} or None."""
-    champion = find_champion(sagemaker, group)
+def load_champion(sagemaker, s3, group: str, ssm=None) -> dict | None:
+    """find_champion() plus its model, loaded: {"version", "source", "booster"} or None."""
+    champion = find_champion(sagemaker, group, ssm)
     if champion is None:
         return None
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(tmp) / "model.tar.gz"
         s3.download_file(*_split_s3(champion["model_data_url"]), str(local))
         booster, _ = load_booster(local)
-    return {"version": champion["version"], "booster": booster}
+    return {"version": champion["version"], "source": champion["source"], "booster": booster}
 
 
 def register_challenger(sagemaker, s3, metrics_uri: str, model_uri: str, group: str, region: str):
