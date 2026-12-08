@@ -12,8 +12,8 @@ drift detection, retraining, DR – not model accuracy.
 
 Phase 1 (foundations, data and baseline model) – complete. Phase 2 (streaming and serving) –
 complete. Phase 3 (training pipeline and evaluation gate) – complete. Phase 4 (safe deployment
-and scaling) – complete. Phase 5 (observability and SLOs) – complete. Next: Phase 6 (drift
-detection and automated retraining).
+and scaling) – complete. Phase 5 (observability and SLOs) – complete. Phase 6 (drift detection,
+automated retraining and promotion) – complete. Next: Phase 7 (disaster recovery).
 
 ### Phase 1 – data and baseline model
 
@@ -285,6 +285,85 @@ All persistent - and the Grafana workspace bills its minimum licence while it ex
 destroyed when the project is finished. `python scripts/ops/check_teardown.py` proves nothing
 hourly is left after a teardown.
 
+### Phase 6 – drift detection, automated retraining and promotion
+
+```
+simulator --(drift switch: SSM /fs/simulator/drift)--> Kafka --> consumer --> scored archive (S3)
+    \--(chargebacks, 1-3 simulated days later)--> S3 labels/chargebacks/
+hourly drift check (ECS task) --PSI per feature, per model--> CloudWatch --> alarm fs-data-drift
+alarm --> EventBridge --> SQS retrain request
+retrain check (ECS task, every 15 min): request + matured post-drift days?
+    --> build live/vN (archive + chargebacks) --> SageMaker pipeline --> gate --> registry (Pending)
+person approves --> EventBridge --> GitHub repository_dispatch --> Promote model workflow --> PR
+person merges --> 40-serving canary --> promotion verify --> /fs/model/champion (SSM)
+```
+
+![Alert rate during the drift test](docs/images/drift-alert-rate.png)
+
+*Alerts by model during the first drift test: prices doubled at 16:11 and the daily alert burst
+rose from ~11 to 27 a minute - the model's decisions changed before anyone retrained it.*
+
+- **The world can be changed on demand.** The simulator reads a drift scenario from SSM every
+  minute (`amount_inflation` doubles every amount) - no restart, fail-safe on a bad value, and
+  reset by the nightly teardown.
+- **Labels arrive late, as in a bank.** Kafka never carries `is_fraud`. For each fraud the
+  simulator posts a chargeback 1-3 simulated days later (about 1 in 10 is never reported).
+- **Drift is our own PSI job.** SageMaker Model Monitor is closed to new customers, so an hourly
+  ECS task compares the previous clock hour of the scored archive with *the serving model's own*
+  training baseline (written by the pipeline's Prepare step): one PSI per feature and model
+  version. Only the 8 purchase features can raise the alarm (worst one over 0.25 in either of the
+  last two hours); the 6 card-history features are reported only, because they always look
+  different while a fresh stream warms up. Fewer than 20,000 rows gives no verdict, and a
+  missing baseline is an error, never "no drift".
+- **The alarm files a retrain request; it doesn't retrain.** Detection needs no labels;
+  retraining does. The alarm's state change lands on an SQS queue, and a retrain check every 15
+  minutes waits until enough days **after** the drift have matured (2 train + 1 validation +
+  1 test, plus the 3-day chargeback window). Then it builds `live/vN` from the session
+  (point-in-time cut-off, maturity, dedupe by transaction ID), starts the pipeline with
+  `SkipDays` so features use the whole session but training uses only post-drift days, and
+  deletes the request: one drift episode, one retrain.
+- **The gate compares with production.** The champion is the version the last deploy verified
+  as serving (`/fs/model/champion`), falling back to the newest Approved version.
+- **Approval opens the promotion PR.** Approving a version in the registry emits an event;
+  EventBridge calls GitHub's `repository_dispatch` (token in an EventBridge connection, set by
+  hand, never in Terraform state), and the Promote model workflow rewrites `model.auto.tfvars`
+  and opens a PR carrying the gate's evidence. A person merges; the Phase 4 canary deploys.
+
+**Measured (28 Nov - 7 Dec 2026, simulator at 10 and 20 transactions/s):**
+
+| Check | Result |
+|---|---|
+| Drift check, world unchanged | amount PSI 0.0004; full hour stable |
+| Prices doubled | Partly-drifted hour 0.2495 (no alarm); first full hour **0.397 -> alarm + email** |
+| Training-set builder (28 Nov session) | 114,334 transactions -> 64,028 matured rows, 314 frauds; letters after the cut-off ignored |
+| Readiness arithmetic | Waited exactly until the session passed first post-drift day + 4 + 3 days |
+| Retrain on post-drift days (live/v2) | PR-AUC **0.605 -> 0.698**, recall 62% -> 74% at the same ~111 alerts/day |
+| Fully automatic run (7 Dec) | Alarm 13:06 -> retrain started 13:56 in the container -> v10 registered; v10 not better than v9 on the same days, so **v10 rejected, v9 promoted** by a person |
+| Approval -> PR | Promotion PR opened ~1 minute after approval, no clicks |
+| After promotion | Same doubled-price traffic: v2 amount PSI **0.392**, v9 **0.0003** |
+
+#### What the tests taught
+
+- **Retraining can't start when the alarm rings.** The new world's labels haven't arrived; an
+  immediate retrain mostly relearns the old world. The gap is bridged by waiting, not by
+  training on immature data.
+- **"Approved" is not "in production".** The gate first compared v10 with v9 (approved, not yet
+  deployed) while v2 was serving - hence the champion parameter written by the deploy.
+- **Passing the gate isn't the same as being better.** v10 passed on tolerance; v9 was better
+  on the same days and proven on a second session. That choice is why approval is human.
+- **Failures only a live run finds:** a read-only container with no writable `/tmp`; a
+  pipeline-only change that rebuilt every image and restarted (and replayed) the simulator
+  mid-session - so "session progress" is now the latest time seen, never the newest file; an
+  account quota for processing instances that dropped to 0; a nightly teardown that GitHub
+  started 8 hours late and that destroyed a fresh rebuild - so a late scheduled run now stands
+  down when a deploy has run since its slot.
+- **A short window can look like drift.** A 41-minute window over-represented early hours of the
+  day: `hour_of_day` scored 0.12 on unchanged data. Daily-cycle features need whole cycles.
+
+**Cost:** the drift check and retrain check are seconds of Fargate an hour; each retrain ~$0.10;
+SQS, EventBridge and the SSM parameters effectively free; the EventBridge connection's secret
+~$0.40/month (persistent). Everything hourly is in 35-apps, destroyed nightly.
+
 ## Repository layout
 
 ```
@@ -301,13 +380,16 @@ terraform/
     10-network/        P  VPC over 3 AZs: public/app/data subnets, S3 endpoint, flow logs, security groups
     15-nat/            E  NAT gateway per AZ + default routes for the app subnets
     18-data/           P  S3: datasets, artefacts, scored archive, endpoint data capture
-    19-ml/             P  IAM roles (endpoint, ECS tasks, training pipeline), model registry group
+    19-ml/             P  IAM roles (endpoint, ECS tasks, pipeline, drift + retrain checks),
+                          model registry group, approval -> GitHub promotion trigger,
+                          /fs/model/champion
     20-observability/  P  Managed Prometheus + Managed Grafana workspaces, alert rules (prometheus/
                           rules.yml + promtool tests), Alertmanager -> SNS, Grafana service account
     25-dashboards/     P  Grafana data sources and dashboards (dashboards/*.json)
     30-streaming/      E  MSK (3 x m7g.large, KRaft, IAM auth, TLS) + ECS cluster
     35-apps/           E  simulator + consumer services, metrics collector sidecar,
-                          MSK consumer-lag alarm
+                          MSK consumer-lag alarm, drift switch, hourly drift check + alarm,
+                          retrain request queue + 15-minute retrain check
     40-serving/        E  endpoint fs-fraud: current + last-known-good model, canary deployment,
                           rollback alarms, auto scaling (2-4), data capture
 .github/workflows/
@@ -317,6 +399,8 @@ terraform/
   training-pipeline.yml  upsert and run the SageMaker training pipeline; by hand with overrides
   terraform-deploy.yml   plan on PR (comment), approval-gated apply on main, one-click rebuild
   terraform-destroy.yml  nightly teardown of ephemeral stacks + SageMaker sweep + verify
+                         (a late scheduled run stands down if a session is in progress)
+  promote-model.yml      an approved model version -> promotion PR with the gate's evidence
 docker/                container images (simulator, consumer, pipeline steps)
 docs/security.md       image scanning policy, accepted risk, hardening backlog
 docs/images/           dashboard screenshots used in this README
@@ -343,12 +427,19 @@ src/fraudstream/       the Python package (pip install -e ".[dev,train,stream]")
   storage.py           immutable dataset versions: Parquet + manifest, local and S3
   training/            time split, XGBoost training, evaluation at an alert budget
   pipeline/            pipeline steps, gate, definition and launcher (python -m fraudstream.pipeline)
-  promotion.py         promote / check / verify a model version (python -m fraudstream.promotion)
+  monitoring/          drift baselines, PSI and the hourly check (python -m fraudstream.monitoring)
+  feedback/            live session + chargebacks -> labelled dataset live/vN
+                       (python -m fraudstream.feedback)
+  retrain/             retrain requests -> readiness -> build + start the pipeline
+                       (python -m fraudstream.retrain)
+  promotion.py         promote / check / verify / pr-body for a model version, records the champion
+                       (python -m fraudstream.promotion)
   deploy_guard.py      refuses plans that would replace the endpoint or MSK
 tests/                 pytest: generator, features, leakage, skew, reproducibility, registry,
                        endpoint format, consumer (scoring, checkpoint order, hand-overs), audit,
                        pipeline definition and gate, promotion, plan guard, consumer metrics,
-                       teardown check
+                       teardown check, drift switch, chargebacks, PSI and drift check,
+                       training-set builder, retrain readiness and replay
 pyproject.toml         package definition, dependencies, pytest and ruff settings
 ```
 
