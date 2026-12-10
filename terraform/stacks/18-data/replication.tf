@@ -17,6 +17,14 @@
 #     leaves the DR copy intact.
 #   - lifecycle expiry: each replica bucket has its own rules, the same as its
 #     source (scored expires after 90 days; datasets and artefacts are kept).
+# KMS-encrypted objects: SageMaker writes its outputs (model.tar.gz, train/
+#     test CSVs, evaluation.json) with SSE-KMS under the AWS-managed aws/s3
+#     key when no key is given. S3 replication skips KMS objects unless the
+#     rule opts in, so the first backfill copied only 26 of 112 artefacts and
+#     none of the model files. A KMS key never leaves its region, so S3
+#     decrypts with aws/s3 in us-east-1 and re-encrypts with aws/s3 in
+#     us-west-2 (free, rotated by AWS; a bank would use its own multi-region
+#     keys - recorded in docs/DR.md).
 # Storage class STANDARD: archive files are ~50 KB, and STANDARD_IA bills every
 #       object as at least 128 KB for at least 30 days, so IA would cost more.
 # RPO: most objects arrive within minutes; no SLA without Replication Time
@@ -26,6 +34,17 @@
 # -----------------------------------------------------------------------------
 locals {
   replicated = { for k, v in var.buckets : k => v if v.replicate }
+}
+
+# The AWS-managed S3 key in each region. Looking it up by alias also creates
+# it in us-west-2 if nothing there has used it yet.
+data "aws_kms_key" "s3_source" {
+  key_id = "alias/aws/s3"
+}
+
+data "aws_kms_key" "s3_replica" {
+  provider = aws.dr
+  key_id   = "alias/aws/s3"
 }
 
 module "replica" {
@@ -90,6 +109,32 @@ data "aws_iam_policy_document" "replication" {
     actions   = ["s3:ReplicateObject", "s3:ReplicateDelete", "s3:ReplicateTags"]
     resources = [for k in keys(local.replicated) : "${module.replica[k].arn}/*"]
   }
+
+  # Unlock KMS-encrypted source objects - only when S3 in us-east-1 asks
+  statement {
+    sid       = "DecryptSource"
+    actions   = ["kms:Decrypt"]
+    resources = [data.aws_kms_key.s3_source.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["s3.${var.aws_region}.amazonaws.com"]
+    }
+  }
+
+  # Lock the copies with the DR region's key - only when S3 there asks
+  statement {
+    sid       = "EncryptReplica"
+    actions   = ["kms:Encrypt"]
+    resources = [data.aws_kms_key.s3_replica.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["s3.${var.dr_region}.amazonaws.com"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "replication" {
@@ -110,6 +155,13 @@ resource "aws_s3_bucket_replication_configuration" "this" {
 
     filter {} # the whole bucket
 
+    # Include SSE-KMS objects (SageMaker outputs), not only SSE-S3 ones
+    source_selection_criteria {
+      sse_kms_encrypted_objects {
+        status = "Enabled"
+      }
+    }
+
     # Deletes stay in us-east-1: the DR copy survives an accidental delete
     delete_marker_replication {
       status = "Disabled"
@@ -118,6 +170,11 @@ resource "aws_s3_bucket_replication_configuration" "this" {
     destination {
       bucket        = module.replica[each.key].arn
       storage_class = "STANDARD"
+
+      # Re-encrypt KMS objects with the DR region's key (SSE-S3 ones stay SSE-S3)
+      encryption_configuration {
+        replica_kms_key_id = data.aws_kms_key.s3_replica.arn
+      }
     }
   }
 

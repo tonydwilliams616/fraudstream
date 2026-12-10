@@ -17,6 +17,13 @@
 # Usage:
 #   scripts/ops/backfill_replication.sh start          create the three jobs
 #   scripts/ops/backfill_replication.sh status ID...   show each job's progress
+#   scripts/ops/backfill_replication.sh verify         compare object counts
+#
+# Why verify: a job that reports "Complete, 0 failed" only covered the objects
+# it considered ELIGIBLE. The first run silently left out every SSE-KMS
+# object (all SageMaker outputs) because the rule didn't include them yet.
+# Counting both sides is the real check. The replica may hold MORE objects:
+# deletes are not replicated.
 #
 # Needs: AWS credentials for the fraudstream account (source ./aws-login.sh).
 # Cost: ~$0.25 per job + $1 per million objects + $0.02/GB copied.
@@ -25,13 +32,14 @@ set -euo pipefail
 
 ACCOUNT_ID="831547420318"
 REGION="us-east-1"
+DR_REGION="us-west-2"
 BUCKETS=(datasets artefacts scored)
 ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/fs-s3-batch-replication"
 REPORT_BUCKET_ARN="arn:aws:s3:::fs-artefacts-${ACCOUNT_ID}"
 REPORT_PREFIX="dr/batch-replication"
 
 usage() {
-  echo "usage: $0 start | status JOB_ID [JOB_ID...]" >&2
+  echo "usage: $0 start | status JOB_ID [JOB_ID...] | verify" >&2
   exit 2
 }
 
@@ -49,9 +57,10 @@ start_jobs() {
   local bucket source_arn token job_id
   for bucket in "${BUCKETS[@]}"; do
     source_arn="arn:aws:s3:::fs-${bucket}-${ACCOUNT_ID}"
-    # Same token on a retry = same job, so a re-run after a network error
-    # can't create a duplicate
-    token="fs-backfill-${bucket}-$(date -u +%Y%m%d)"
+    # Same token within the same minute = same job, so an immediate retry
+    # after a network error can't create a duplicate, but a deliberate re-run
+    # later (e.g. after a rule change) starts a new job
+    token="fs-backfill-${bucket}-$(date -u +%Y%m%dT%H%M)"
 
     job_id=$(aws s3control create-job \
       --region "$REGION" \
@@ -93,12 +102,33 @@ show_status() {
   done
 }
 
+count_objects() {
+  aws s3 ls "s3://$1/" --recursive --summarize --region "$2" |
+    awk '/Total Objects:/ {print $3}'
+}
+
+verify_counts() {
+  local bucket source replica src_count dst_count verdict
+  printf '%-14s %8s %8s  %s\n' bucket source replica verdict
+  for bucket in "${BUCKETS[@]}"; do
+    source="fs-${bucket}-${ACCOUNT_ID}"
+    replica="${source}-${DR_REGION}"
+    src_count=$(count_objects "$source" "$REGION")
+    dst_count=$(count_objects "$replica" "$DR_REGION")
+    if ((dst_count >= src_count)); then verdict="OK"; else verdict="MISSING $((src_count - dst_count))"; fi
+    printf '%-14s %8s %8s  %s\n' "$bucket" "$src_count" "$dst_count" "$verdict"
+  done
+}
+
 [[ $# -ge 1 ]] || usage
 check_account
 
 case "$1" in
   start)
     start_jobs
+    ;;
+  verify)
+    verify_counts
     ;;
   status)
     shift
