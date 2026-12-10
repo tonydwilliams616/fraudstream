@@ -27,3 +27,8 @@ output "replication_role_arn" {
   description = "Role S3 assumes to copy new objects to the DR region."
   value       = aws_iam_role.replication.arn
 }
+
+output "batch_replication_role_arn" {
+  description = "Role for the one-off Batch Replication backfill (scripts/ops/backfill_replication.sh)."
+  value       = aws_iam_role.batch_replication.arn
+}
