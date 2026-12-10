@@ -12,6 +12,9 @@
 #     Only recent data matters for drift, so 30 days.
 # Versioning keeps overwritten/deleted objects for noncurrent_days, so a bad
 # write (or a bad script) can be rolled back.
+# replicate = true copies the bucket to the DR region (Phase 7): datasets,
+# artefacts and scored are what a restore needs. capture is not - nothing in
+# DR reads it (drift checks read the scored archive).
 # -----------------------------------------------------------------------------
 variable "project_name" {
   description = "Short prefix used for naming resources (fs = fraudstream)."
@@ -25,6 +28,12 @@ variable "aws_region" {
   default     = "us-east-1"
 }
 
+variable "dr_region" {
+  description = "Disaster-recovery region that replicated buckets are copied to."
+  type        = string
+  default     = "us-west-2"
+}
+
 variable "aws_account_id" {
   description = "The fraudstream-dev account ID. The provider refuses to run against any other account."
   type        = string
@@ -32,21 +41,25 @@ variable "aws_account_id" {
 }
 
 variable "buckets" {
-  description = "Data buckets: purpose and optional expiry (days) for current objects; null = keep forever."
+  description = "Data buckets: purpose, optional expiry (days) for current objects (null = keep forever), and whether to replicate to the DR region."
   type = map(object({
     purpose     = string
     expire_days = optional(number)
+    replicate   = optional(bool, false)
   }))
   default = {
     datasets = {
-      purpose = "Versioned training datasets - transactions/vN with manifests"
+      purpose   = "Versioned training datasets - transactions/vN with manifests"
+      replicate = true
     }
     artefacts = {
-      purpose = "Model artefacts with metrics and model cards and reference tables"
+      purpose   = "Model artefacts with metrics and model cards and reference tables"
+      replicate = true
     }
     scored = {
       purpose     = "Archive of every scored event - raw fields plus features and score and model version"
       expire_days = 90
+      replicate   = true
     }
     capture = {
       purpose     = "SageMaker endpoint data capture read by Model Monitor"
