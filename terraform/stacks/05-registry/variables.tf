@@ -16,6 +16,12 @@ variable "aws_region" {
   default     = "us-east-1"
 }
 
+variable "dr_region" {
+  description = "Disaster-recovery region that images are replicated to."
+  type        = string
+  default     = "us-west-2"
+}
+
 variable "aws_account_id" {
   description = "The fraudstream-dev account ID. The provider refuses to run against any other account."
   type        = string
