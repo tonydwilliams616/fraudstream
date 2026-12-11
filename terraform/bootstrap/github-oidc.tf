@@ -77,23 +77,24 @@ resource "aws_iam_role_policy_attachment" "github_plan_readonly" {
 }
 
 # Plan needs to read state and create/remove the S3 lock file - nothing more.
+# Both state buckets: the primary one and the DR region's (Phase 7).
 data "aws_iam_policy_document" "github_plan_state" {
   statement {
     sid       = "ListStateBucket"
     actions   = ["s3:ListBucket"]
-    resources = [aws_s3_bucket.tfstate.arn]
+    resources = [aws_s3_bucket.tfstate.arn, aws_s3_bucket.tfstate_dr.arn]
   }
 
   statement {
     sid       = "ReadState"
     actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.tfstate.arn}/*"]
+    resources = ["${aws_s3_bucket.tfstate.arn}/*", "${aws_s3_bucket.tfstate_dr.arn}/*"]
   }
 
   statement {
     sid       = "ManageLockFiles"
     actions   = ["s3:PutObject", "s3:DeleteObject"]
-    resources = ["${aws_s3_bucket.tfstate.arn}/*.tflock"]
+    resources = ["${aws_s3_bucket.tfstate.arn}/*.tflock", "${aws_s3_bucket.tfstate_dr.arn}/*.tflock"]
   }
 }
 

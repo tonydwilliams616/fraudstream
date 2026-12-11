@@ -36,3 +36,8 @@ output "github_promote_role_arn" {
   description = "Role for reading an approved model package and its evaluation from main (promotion PRs) - GitHub variable AWS_PROMOTE_ROLE_ARN."
   value       = aws_iam_role.github_promote.arn
 }
+
+output "dr_state_bucket_name" {
+  description = "S3 bucket in the DR region holding Terraform state for the DR instances of the stacks."
+  value       = aws_s3_bucket.tfstate_dr.id
+}
