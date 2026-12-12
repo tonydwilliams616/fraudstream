@@ -20,29 +20,36 @@ data "aws_availability_zones" "selected" {
 
   filter {
     name   = "zone-id"
-    values = keys(var.az_slots)
+    values = keys(local.az_slots)
   }
 }
 
 locals {
   name = var.project_name
 
+  # This instance's region settings, and a suffix for global names (IAM) so the
+  # DR instance can't clash with the primary one. Empty in the primary region,
+  # so its names - and its plan - don't change.
+  vpc_cidr = var.vpc_cidr[var.aws_region]
+  az_slots = var.az_slots[var.aws_region]
+  suffix   = var.aws_region == var.primary_region ? "" : "-${var.aws_region}"
+
   # AZ ID -> AZ name in this account, plus the AZ's fixed slot for CIDR maths.
   az_name_by_id = zipmap(data.aws_availability_zones.selected.zone_ids, data.aws_availability_zones.selected.names)
   azs = {
-    for id, slot in var.az_slots : id => { slot = slot, name = local.az_name_by_id[id] }
+    for id, slot in local.az_slots : id => { slot = slot, name = local.az_name_by_id[id] }
   }
-  az_ids = keys(var.az_slots) # sorted, so outputs keep a stable order
+  az_ids = keys(local.az_slots) # sorted, so outputs keep a stable order
 
   # The /16 carved up by slot (shown for 10.40.0.0/16, slots 0-2 in use):
   #   public 10.40.0-5.0/24    data 10.40.10-15.0/24    app 10.40.16.0/20 upwards
-  public_cidr = { for id, az in local.azs : id => cidrsubnet(var.vpc_cidr, 8, az.slot) }
-  data_cidr   = { for id, az in local.azs : id => cidrsubnet(var.vpc_cidr, 8, 10 + az.slot) }
-  app_cidr    = { for id, az in local.azs : id => cidrsubnet(var.vpc_cidr, 4, 1 + az.slot) }
+  public_cidr = { for id, az in local.azs : id => cidrsubnet(local.vpc_cidr, 8, az.slot) }
+  data_cidr   = { for id, az in local.azs : id => cidrsubnet(local.vpc_cidr, 8, 10 + az.slot) }
+  app_cidr    = { for id, az in local.azs : id => cidrsubnet(local.vpc_cidr, 4, 1 + az.slot) }
 }
 
 resource "aws_vpc" "main" {
-  cidr_block           = var.vpc_cidr
+  cidr_block           = local.vpc_cidr
   enable_dns_support   = true
   enable_dns_hostnames = true # needed for MSK bootstrap names and VPC interface endpoints
 

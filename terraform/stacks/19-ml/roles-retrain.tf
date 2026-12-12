@@ -26,7 +26,7 @@ locals {
 }
 
 resource "aws_iam_role" "retrain_check" {
-  name               = "${local.name}-retrain-check"
+  name               = "${local.name}-retrain-check${local.suffix}"
   description        = "Retrain check: builds live/vN once post-drift labels mature and starts the training pipeline"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
 }

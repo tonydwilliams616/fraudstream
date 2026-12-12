@@ -19,7 +19,7 @@ locals {
 }
 
 resource "aws_iam_role" "drift_check" {
-  name               = "${local.name}-drift-check"
+  name               = "${local.name}-drift-check${local.suffix}"
   description        = "Hourly drift check: reads the scored archive and baselines, publishes PSI metrics"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
 }
@@ -85,7 +85,7 @@ data "aws_iam_policy_document" "scheduler_assume" {
 }
 
 resource "aws_iam_role" "drift_scheduler" {
-  name               = "${local.name}-drift-scheduler"
+  name               = "${local.name}-drift-scheduler${local.suffix}"
   description        = "EventBridge Scheduler: starts the drift check and retrain check tasks"
   assume_role_policy = data.aws_iam_policy_document.scheduler_assume.json
 }

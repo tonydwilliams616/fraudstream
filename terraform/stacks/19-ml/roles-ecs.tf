@@ -38,7 +38,7 @@ data "aws_iam_policy_document" "ecs_tasks_assume" {
 
 # --- task execution (shared) ----------------------------------------------------
 resource "aws_iam_role" "ecs_task_execution" {
-  name               = "${local.name}-ecs-task-execution"
+  name               = "${local.name}-ecs-task-execution${local.suffix}"
   description        = "Used by ECS to pull images and write logs for fraudstream tasks"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
 }
@@ -61,7 +61,7 @@ data "aws_iam_policy_document" "reference_tables" {
 
 # --- simulator --------------------------------------------------------------------
 resource "aws_iam_role" "simulator" {
-  name               = "${local.name}-simulator"
+  name               = "${local.name}-simulator${local.suffix}"
   description        = "Simulator task: produces synthetic transactions to Kafka"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
 }
@@ -109,7 +109,7 @@ resource "aws_iam_role_policy" "simulator" {
 
 # --- consumer ---------------------------------------------------------------------
 resource "aws_iam_role" "consumer" {
-  name               = "${local.name}-consumer"
+  name               = "${local.name}-consumer${local.suffix}"
   description        = "Consumer task: scores transactions and publishes results and alerts"
   assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
 }
