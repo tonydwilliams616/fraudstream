@@ -1,5 +1,7 @@
 # Local .terraform directories
 .terraform/
+# Per-region init folders made by scripts/tf-region.sh (Phase 7)
+.terraform-*/
 
 # .tfstate files
 *.tfstate

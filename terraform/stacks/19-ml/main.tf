@@ -7,8 +7,18 @@
 # evaluation gate (Phase 3) registers candidates; only an Approved version is
 # deployed. The group is just a record - the model files stay in the
 # artefacts bucket, and each version points at its model.tar.gz.
+#
+# Per region (Phase 7): the same stack runs in us-east-1 and, for DR, in
+# us-west-2 (scripts/tf-region.sh). Outside the primary region:
+#   - IAM role names get a "-<region>" suffix (IAM is global; the names would
+#     clash). In the primary region the suffix is empty, so nothing changes.
+#   - the buckets are the DR replicas (fs-<name>-<account>-<region>), found by
+#     name: 18-data's state lives in us-east-1, and a DR stack must never read
+#     state from the region it is recovering from.
+#   - the promotion rule (approval -> GitHub PR) is off; see promotion.tf.
 # -----------------------------------------------------------------------------
 data "terraform_remote_state" "data" {
+  count   = local.is_primary ? 1 : 0 # DR reads nothing from us-east-1
   backend = "s3"
 
   config = {
@@ -19,8 +29,19 @@ data "terraform_remote_state" "data" {
 }
 
 locals {
-  name    = var.project_name
-  buckets = data.terraform_remote_state.data.outputs.bucket_arns # datasets, artefacts, scored, capture
+  name       = var.project_name
+  is_primary = var.aws_region == var.primary_region
+  suffix     = local.is_primary ? "" : "-${var.aws_region}" # for global (IAM) names
+
+  # datasets, artefacts, scored, capture. In DR: the replicas, by name (capture
+  # isn't replicated - the DR endpoint runs without data capture, so that ARN
+  # names a bucket that doesn't exist and is never used).
+  buckets = local.is_primary ? data.terraform_remote_state.data[0].outputs.bucket_arns : {
+    for b in ["datasets", "artefacts", "scored", "capture"] :
+    b => "arn:aws:s3:::${local.name}-${b}-${var.aws_account_id}-${var.aws_region}"
+  }
+
+  xgboost_image_account = var.xgboost_image_accounts[var.aws_region]
 
   # Fixed names the ephemeral stacks will use (see variables.tf for why).
   msk_cluster_name = "${local.name}-msk"

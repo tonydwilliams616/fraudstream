@@ -15,7 +15,13 @@ variable "project_name" {
 }
 
 variable "aws_region" {
-  description = "AWS region."
+  description = "AWS region this instance of the stack runs in (us-east-1, or us-west-2 for DR)."
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "primary_region" {
+  description = "The main region. Elsewhere, IAM role names get a region suffix, buckets are the DR replicas, and the promotion rule is off."
   type        = string
   default     = "us-east-1"
 }
@@ -46,10 +52,13 @@ variable "dataset_version" {
   default     = "transactions/v2"
 }
 
-variable "xgboost_image_account" {
-  description = "AWS-owned ECR account hosting SageMaker's built-in XGBoost image in us-east-1."
-  type        = string
-  default     = "683313688378"
+variable "xgboost_image_accounts" {
+  description = "Per region: the AWS-owned ECR account hosting SageMaker's built-in XGBoost image (it differs by region)."
+  type        = map(string)
+  default = {
+    "us-east-1" = "683313688378"
+    "us-west-2" = "246618743249"
+  }
 }
 
 variable "github_repository" {

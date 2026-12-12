@@ -28,9 +28,15 @@
 # Cost: the connection's Secrets Manager secret, ~$0.40 a month; the rule,
 #       API calls and the parameter are effectively free. PERSISTENT:
 #       approvals can happen on days the stack is down.
+# DR instance (Phase 7): the champion parameter exists in every region (the DR
+#       deploy records what it serves), but the approval -> PR rule only runs
+#       in the primary region (count = 0 elsewhere): during a disaster a model
+#       is promoted by hand. Adding count moved the primary region's objects
+#       to [0] automatically - its plan shows "moved", not destroy/create.
 # -----------------------------------------------------------------------------
 locals {
   github_dispatch_url = "https://api.github.com/repos/${var.github_repository}/dispatches"
+  promotion_count     = local.is_primary ? 1 : 0
 }
 
 resource "aws_ssm_parameter" "champion" {
@@ -46,6 +52,8 @@ resource "aws_ssm_parameter" "champion" {
 }
 
 resource "aws_cloudwatch_event_connection" "github" {
+  count = local.promotion_count
+
   name               = "${local.name}-github"
   description        = "GitHub API token for repository_dispatch (promotion PRs). Set by hand; see promotion.tf."
   authorization_type = "API_KEY"
@@ -63,15 +71,19 @@ resource "aws_cloudwatch_event_connection" "github" {
 }
 
 resource "aws_cloudwatch_event_api_destination" "github_dispatch" {
+  count = local.promotion_count
+
   name                             = "${local.name}-github-dispatch"
   description                      = "GitHub repository_dispatch for ${var.github_repository}"
   invocation_endpoint              = local.github_dispatch_url
   http_method                      = "POST"
   invocation_rate_limit_per_second = 1
-  connection_arn                   = aws_cloudwatch_event_connection.github.arn
+  connection_arn                   = aws_cloudwatch_event_connection.github[0].arn
 }
 
 resource "aws_cloudwatch_event_rule" "model_approved" {
+  count = local.promotion_count
+
   name        = "${local.name}-model-approved"
   description = "A fs-fraud-detection version became Approved: open its promotion PR"
 
@@ -87,10 +99,12 @@ resource "aws_cloudwatch_event_rule" "model_approved" {
 }
 
 resource "aws_cloudwatch_event_target" "model_approved" {
-  rule      = aws_cloudwatch_event_rule.model_approved.name
+  count = local.promotion_count
+
+  rule      = aws_cloudwatch_event_rule.model_approved[0].name
   target_id = "github-repository-dispatch"
-  arn       = aws_cloudwatch_event_api_destination.github_dispatch.arn
-  role_arn  = aws_iam_role.promotion_events.arn
+  arn       = aws_cloudwatch_event_api_destination.github_dispatch[0].arn
+  role_arn  = aws_iam_role.promotion_events[0].arn
 
   http_target {
     header_parameters = {
@@ -134,25 +148,31 @@ data "aws_iam_policy_document" "events_assume" {
 }
 
 resource "aws_iam_role" "promotion_events" {
-  name               = "${local.name}-promotion-events"
+  count = local.promotion_count
+
+  name               = "${local.name}-promotion-events${local.suffix}"
   description        = "EventBridge: call the GitHub repository_dispatch API destination when a model is approved"
   assume_role_policy = data.aws_iam_policy_document.events_assume.json
 }
 
 data "aws_iam_policy_document" "promotion_events" {
+  count = local.promotion_count
+
   statement {
     sid     = "InvokeGitHubDispatch"
     actions = ["events:InvokeApiDestination"]
     resources = [
-      aws_cloudwatch_event_api_destination.github_dispatch.arn,
+      aws_cloudwatch_event_api_destination.github_dispatch[0].arn,
       # the ARN can carry a generated suffix (api-destination/<name>/<id>)
-      "arn:aws:events:${var.aws_region}:${var.aws_account_id}:api-destination/${aws_cloudwatch_event_api_destination.github_dispatch.name}/*",
+      "arn:aws:events:${var.aws_region}:${var.aws_account_id}:api-destination/${aws_cloudwatch_event_api_destination.github_dispatch[0].name}/*",
     ]
   }
 }
 
 resource "aws_iam_role_policy" "promotion_events" {
+  count = local.promotion_count
+
   name   = "invoke-github-dispatch"
-  role   = aws_iam_role.promotion_events.id
-  policy = data.aws_iam_policy_document.promotion_events.json
+  role   = aws_iam_role.promotion_events[0].id
+  policy = data.aws_iam_policy_document.promotion_events[0].json
 }

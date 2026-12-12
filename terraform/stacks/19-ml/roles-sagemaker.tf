@@ -30,7 +30,7 @@ data "aws_iam_policy_document" "sagemaker_assume" {
 }
 
 resource "aws_iam_role" "sagemaker_execution" {
-  name               = "${local.name}-sagemaker-execution"
+  name               = "${local.name}-sagemaker-execution${local.suffix}"
   description        = "Runs the fraud-scoring SageMaker endpoint"
   assume_role_policy = data.aws_iam_policy_document.sagemaker_assume.json
 }
@@ -62,7 +62,7 @@ data "aws_iam_policy_document" "sagemaker_execution" {
       "ecr:BatchGetImage",
       "ecr:GetDownloadUrlForLayer",
     ]
-    resources = ["arn:aws:ecr:${var.aws_region}:${var.xgboost_image_account}:repository/sagemaker-xgboost"]
+    resources = ["arn:aws:ecr:${var.aws_region}:${local.xgboost_image_account}:repository/sagemaker-xgboost"]
   }
 
   statement {

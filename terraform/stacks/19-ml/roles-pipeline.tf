@@ -25,7 +25,7 @@ locals {
 }
 
 resource "aws_iam_role" "sagemaker_pipeline" {
-  name               = "${local.name}-sagemaker-pipeline"
+  name               = "${local.name}-sagemaker-pipeline${local.suffix}"
   description        = "Runs the fs-fraud-training SageMaker Pipeline and its jobs"
   assume_role_policy = data.aws_iam_policy_document.sagemaker_assume.json
 }
@@ -89,7 +89,7 @@ data "aws_iam_policy_document" "sagemaker_pipeline" {
     ]
     resources = [
       "arn:aws:ecr:${var.aws_region}:${var.aws_account_id}:repository/${local.name}/pipeline",
-      "arn:aws:ecr:${var.aws_region}:${var.xgboost_image_account}:repository/sagemaker-xgboost",
+      "arn:aws:ecr:${var.aws_region}:${local.xgboost_image_account}:repository/sagemaker-xgboost",
     ]
   }
 
