@@ -35,7 +35,7 @@ data "aws_iam_policy_document" "flow_logs_assume" {
 }
 
 resource "aws_iam_role" "flow_logs" {
-  name               = "${local.name}-vpc-flow-logs"
+  name               = "${local.name}-vpc-flow-logs${local.suffix}" # IAM is global
   assume_role_policy = data.aws_iam_policy_document.flow_logs_assume.json
 }
 
