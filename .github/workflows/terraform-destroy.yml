@@ -27,6 +27,12 @@
 #       itself: someone is working, and they tear down by hand. A late run with
 #       no deploy since the slot still destroys - the stack was forgotten, and
 #       that is what the safety net is for. Manual runs are never skipped.
+# Regions (Phase 7, DR): the ephemeral stacks also run in the DR region during
+#       a drill, and a forgotten drill bills just like a forgotten session. So
+#       the sweep, the destroy and the verify all run once per region in
+#       REGIONS. Each stack is destroyed through scripts/tf-region.sh, which
+#       uses that region's own state bucket. A region whose stacks were never
+#       built just reports "No changes".
 # RULE: a new hourly-billed resource goes into an ephemeral stack, and that
 #       stack goes into EPHEMERAL_STACKS below, in the same PR.
 # -----------------------------------------------------------------------------
@@ -58,6 +64,8 @@ env:
   # Destroyed in exactly this order (reverse of dependencies). Stacks without
   # code yet are skipped. Keep the plan's section 7 (teardown table) in step.
   EPHEMERAL_STACKS: "40-serving 35-apps 30-streaming 15-nat"
+  # Primary first, then DR. Both must be allowed by scripts/tf-region.sh.
+  REGIONS: "us-east-1 us-west-2"
   # The schedule's slot (keep in step with the cron above) and how late a
   # scheduled run may start before it checks for a session in progress.
   SCHEDULE_SLOT_UTC: "01:47"
@@ -135,6 +143,9 @@ jobs:
       # -----------------------------------------------------------------------
       - name: Stop running SageMaker pipelines, jobs and monitoring schedules
         run: |
+          for region in $REGIONS; do
+          export AWS_REGION="$region" AWS_DEFAULT_REGION="$region"
+          echo "--- $region"
           for p in $(aws sagemaker list-pipelines --query 'PipelineSummaries[].PipelineName' --output text); do
             for arn in $(aws sagemaker list-pipeline-executions --pipeline-name "$p" \
                 --query "PipelineExecutionSummaries[?PipelineExecutionStatus=='Executing'].PipelineExecutionArn" --output text); do
@@ -160,6 +171,7 @@ jobs:
             echo "Stopping monitoring schedule $s"
             aws sagemaker stop-monitoring-schedule --monitoring-schedule-name "$s" || true
           done
+          done
           echo "Sweep 1 done"
 
       - name: Destroy ephemeral stacks in order
@@ -178,16 +190,15 @@ jobs:
             exit 0
           fi
 
-          for stack in $stacks; do
-            echo "::group::Destroy $stack"
-            (
-              cd "$stack"
-              terraform init -input=false
+          for region in $REGIONS; do
+            for stack in $stacks; do
+              echo "::group::Destroy $stack ($region)"
               # Safe when already destroyed - empty state means "No changes"
-              terraform destroy -auto-approve -input=false -no-color -lock-timeout=5m
-            )
-            echo "::endgroup::"
-            echo "- 🗑️ \`$stack\`" >> "$GITHUB_STEP_SUMMARY"
+              scripts/tf-region.sh "$region" "$(basename "$stack")" \
+                destroy -auto-approve -input=false -no-color -lock-timeout=5m
+              echo "::endgroup::"
+              echo "- 🗑️ \`$stack\` ($region)" >> "$GITHUB_STEP_SUMMARY"
+            done
           done
 
       # -----------------------------------------------------------------------
@@ -197,9 +208,11 @@ jobs:
       # -----------------------------------------------------------------------
       - name: Delete endpoints left outside Terraform
         run: |
-          for e in $(aws sagemaker list-endpoints --query 'Endpoints[].EndpointName' --output text); do
-            echo "::warning::Deleting endpoint $e (not removed by Terraform)"
-            aws sagemaker delete-endpoint --endpoint-name "$e" || true
+          for region in $REGIONS; do
+            for e in $(aws sagemaker list-endpoints --region "$region" --query 'Endpoints[].EndpointName' --output text); do
+              echo "::warning::Deleting endpoint $e in $region (not removed by Terraform)"
+              aws sagemaker delete-endpoint --region "$region" --endpoint-name "$e" || true
+            done
           done
           echo "Sweep 2 done"
 
@@ -217,15 +230,18 @@ jobs:
             fi
           }
 
-          check "MSK clusters"      "$(aws kafka list-clusters-v2 --query 'ClusterInfoList[].ClusterName' --output text)"
-          check "NAT gateways"      "$(aws ec2 describe-nat-gateways --filter Name=state,Values=pending,available --query 'NatGateways[].NatGatewayId' --output text)"
+          for region in $REGIONS; do
+          export AWS_REGION="$region" AWS_DEFAULT_REGION="$region"
+          check "MSK clusters ($region)"      "$(aws kafka list-clusters-v2 --query 'ClusterInfoList[].ClusterName' --output text)"
+          check "NAT gateways ($region)"      "$(aws ec2 describe-nat-gateways --filter Name=state,Values=pending,available --query 'NatGateways[].NatGatewayId' --output text)"
           # Every public IPv4 address bills hourly, attached or not
-          check "Elastic IPs"       "$(aws ec2 describe-addresses --query 'Addresses[].AllocationId' --output text)"
-          check "SageMaker endpoints" "$(aws sagemaker list-endpoints --query "Endpoints[?EndpointStatus!='Deleting'].EndpointName" --output text)"
-          check "Training jobs"     "$(aws sagemaker list-training-jobs --status-equals InProgress --query 'TrainingJobSummaries[].TrainingJobName' --output text)"
-          check "Processing jobs"   "$(aws sagemaker list-processing-jobs --status-equals InProgress --query 'ProcessingJobSummaries[].ProcessingJobName' --output text)"
+          check "Elastic IPs ($region)"       "$(aws ec2 describe-addresses --query 'Addresses[].AllocationId' --output text)"
+          check "SageMaker endpoints ($region)" "$(aws sagemaker list-endpoints --query "Endpoints[?EndpointStatus!='Deleting'].EndpointName" --output text)"
+          check "Training jobs ($region)"     "$(aws sagemaker list-training-jobs --status-equals InProgress --query 'TrainingJobSummaries[].TrainingJobName' --output text)"
+          check "Processing jobs ($region)"   "$(aws sagemaker list-processing-jobs --status-equals InProgress --query 'ProcessingJobSummaries[].ProcessingJobName' --output text)"
           for c in $(aws ecs list-clusters --query 'clusterArns[]' --output text); do
-            check "ECS services in $c" "$(aws ecs list-services --cluster "$c" --query 'serviceArns[]' --output text)"
+            check "ECS services in $c ($region)" "$(aws ecs list-services --cluster "$c" --query 'serviceArns[]' --output text)"
+          done
           done
 
           echo "## Verify" >> "$GITHUB_STEP_SUMMARY"

@@ -26,6 +26,14 @@
 #       cluster (an outage). Red on the PR; a hard stop on apply unless the run
 #       was started by hand with allow_replace = true.
 # bootstrap/ is never deployed here - it's applied by hand by an admin.
+# Region (Phase 7, DR): a manual run can target us-west-2. Every stack is run
+#       through scripts/tf-region.sh, the same wrapper used on a laptop: in
+#       us-west-2 it uses that region's state bucket, TF_VAR_aws_region and a
+#       <region>.tfvars if the stack has one (40-serving's DR model pin). Only
+#       the DR-capable stacks can run there; "all" means just those. Pull
+#       requests and merges always mean the primary region. Credentials are
+#       fetched in the target region, so a DR deploy doesn't depend on the
+#       region it is recovering from.
 # -----------------------------------------------------------------------------
 name: Terraform Deploy
 
@@ -64,6 +72,13 @@ on:
         description: "Allow a plan that REPLACES the endpoint or MSK cluster (causes an outage)"
         type: boolean
         default: false
+      region:
+        description: "Region: us-east-1 (primary) or us-west-2 (DR - only the DR-capable stacks)"
+        type: choice
+        default: us-east-1
+        options:
+          - us-east-1
+          - us-west-2
 
 permissions:
   contents: read
@@ -76,6 +91,13 @@ env:
   AWS_REGION: ${{ vars.AWS_REGION }}
   TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
   TF_VAR_grafana_admin_user_ids: ${{ vars.GRAFANA_ADMIN_USER_IDS }}
+  # Target region: only a manual run can choose DR; everything else is primary.
+  # PRIMARY_REGION stays fixed: configure-aws-credentials overwrites AWS_REGION
+  # with the region it was given, so AWS_REGION can't be used for comparisons.
+  PRIMARY_REGION: ${{ vars.AWS_REGION }}
+  REGION: ${{ github.event_name == 'workflow_dispatch' && inputs.region || vars.AWS_REGION }}
+  # Stacks that can run in the DR region (same code, one instance per region).
+  DR_STACKS: "10-network 15-nat 19-ml 30-streaming 35-apps 40-serving"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -135,6 +157,20 @@ jobs:
                 fi
               done
             fi
+          fi
+
+          # DR region: keep only the DR-capable stacks; a single other stack is an error.
+          if [[ "$REGION" != "$PRIMARY_REGION" ]]; then
+            if [[ "$EVENT" == "workflow_dispatch" && "$INPUT_STACK" != "all" && " $DR_STACKS " != *" $INPUT_STACK "* ]]; then
+              echo "::error::$INPUT_STACK only runs in $PRIMARY_REGION. DR stacks: $DR_STACKS"
+              exit 1
+            fi
+            dr=""
+            for d in $selected; do
+              if [[ " $DR_STACKS " == *" $(basename "$d") "* ]]; then dr+="$d"$'\n'; fi
+            done
+            selected="$dr"
+            echo "Region $REGION: DR-capable stacks only"
           fi
 
           # Sorted by name, so the numeric prefixes give the apply order
@@ -280,7 +316,7 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
           role-session-name: gha-apply-${{ github.run_id }}
-          aws-region: ${{ env.AWS_REGION }}
+          aws-region: ${{ env.REGION }} # the target region (DR mustn't need us-east-1)
           # 2 h (the role's maximum, terraform/bootstrap): a full rebuild can run
           # ~45-60 min, and expired credentials mid-apply leave stacks half-built.
           role-duration-seconds: 7200
@@ -303,20 +339,23 @@ jobs:
           # Only a hand-started run can allow it; merges never can.
           ALLOW_REPLACE: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_replace && 'true' || 'false' }}
         run: |
-          echo "## Terraform apply" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Terraform apply ($REGION)" >> "$GITHUB_STEP_SUMMARY"
+          # The model this region serves: model.auto.tfvars in the primary
+          # region, <region>.tfvars (the DR pin) elsewhere.
+          model_file="terraform/stacks/40-serving/model.auto.tfvars"
+          if [[ "$REGION" != "$PRIMARY_REGION" ]]; then
+            model_file="terraform/stacks/40-serving/$REGION.tfvars"
+          fi
+          tf() { scripts/tf-region.sh "$REGION" "$(basename "$stack")" "$@"; }
           for stack in $(echo "$STACKS" | jq -r '.[]'); do
             if [[ "$stack" == "terraform/stacks/40-serving" ]]; then
               # Hard gate: never deploy a model that isn't Approved right now.
-              PYTHONPATH="$GITHUB_WORKSPACE/src" python -m fraudstream.promotion check
+              PYTHONPATH="$GITHUB_WORKSPACE/src" python -m fraudstream.promotion check --file "$model_file"
             fi
-            echo "::group::Apply $stack"
-            (
-              cd "$stack"
-              terraform init -input=false
-              terraform plan -input=false -no-color -lock-timeout=5m -out=tfplan
-              terraform show -json tfplan | PYTHONPATH="$GITHUB_WORKSPACE/src" python -m fraudstream.deploy_guard
-              terraform apply -input=false -no-color -lock-timeout=5m tfplan
-            )
+            echo "::group::Apply $stack ($REGION)"
+            tf plan -input=false -no-color -lock-timeout=5m -out=tfplan
+            tf show -json tfplan | PYTHONPATH="$GITHUB_WORKSPACE/src" python -m fraudstream.deploy_guard
+            tf apply -input=false -no-color -lock-timeout=5m tfplan
             echo "::endgroup::"
             if [[ "$stack" == "terraform/stacks/40-serving" ]]; then
               # Terraform can report a blue/green update as complete even when
@@ -324,7 +363,7 @@ jobs:
               # then record it as the champion the training pipeline compares
               # challengers with (nothing is recorded if the check fails).
               PYTHONPATH="$GITHUB_WORKSPACE/src" python -m fraudstream.promotion verify \
-                --record-champion /fs/model/champion
+                --file "$model_file" --record-champion /fs/model/champion
             fi
             echo "- ✅ \`$stack\`" >> "$GITHUB_STEP_SUMMARY"
           done
