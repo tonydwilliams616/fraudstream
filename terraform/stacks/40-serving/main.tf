@@ -40,12 +40,17 @@
 # Cost: 2 x ml.m5.large ~$0.23/hour while up; during a deployment both fleets
 #   run (~$0.46/hour for ~15 minutes). Create time: ~6-10 minutes; a
 #   blue/green model update takes ~15 minutes.
+# DR instance (Phase 7, us-west-2): the model comes from the DR region's own
+#   registry, pinned in us-west-2.tfvars (scripts/tf-region.sh loads it; a
+#   model package can't be used outside its region), and data capture is off
+#   (nothing in DR reads it, and the capture bucket isn't replicated).
 # -----------------------------------------------------------------------------
 data "terraform_remote_state" "data" {
+  count   = local.is_primary ? 1 : 0 # only for the capture bucket, which DR doesn't use
   backend = "s3"
 
   config = {
-    bucket = "fs-tfstate-831547420318"
+    bucket = local.state_bucket
     key    = "18-data/terraform.tfstate"
     region = var.aws_region
   }
@@ -55,7 +60,7 @@ data "terraform_remote_state" "ml" {
   backend = "s3"
 
   config = {
-    bucket = "fs-tfstate-831547420318"
+    bucket = local.state_bucket
     key    = "19-ml/terraform.tfstate"
     region = var.aws_region
   }
@@ -74,7 +79,7 @@ locals {
   }
   # SageMaker appends <endpoint>/<variant>/<yyyy>/<mm>/<dd>/<hh>/ to this prefix,
   # so files land in datacapture/fs-fraud/AllTraffic/... - Model Monitor reads them there.
-  capture_uri = "s3://${data.terraform_remote_state.data.outputs.bucket_names["capture"]}/datacapture"
+  capture_uri = local.is_primary ? "s3://${data.terraform_remote_state.data[0].outputs.bucket_names["capture"]}/datacapture" : null
 }
 
 resource "aws_sagemaker_model" "fraud" {
@@ -105,21 +110,25 @@ resource "aws_sagemaker_endpoint_configuration" "fraud" {
     initial_variant_weight = 1
   }
 
-  data_capture_config {
-    enable_capture              = true
-    initial_sampling_percentage = var.capture_sampling_percentage
-    destination_s3_uri          = local.capture_uri
+  # Primary region only (see the header): one block, or none in DR.
+  dynamic "data_capture_config" {
+    for_each = local.is_primary ? [1] : []
+    content {
+      enable_capture              = true
+      initial_sampling_percentage = var.capture_sampling_percentage
+      destination_s3_uri          = local.capture_uri
 
-    capture_options {
-      capture_mode = "Input"
-    }
+      capture_options {
+        capture_mode = "Input"
+      }
 
-    capture_options {
-      capture_mode = "Output"
-    }
+      capture_options {
+        capture_mode = "Output"
+      }
 
-    capture_content_type_header {
-      csv_content_types = ["text/csv"]
+      capture_content_type_header {
+        csv_content_types = ["text/csv"]
+      }
     }
   }
 

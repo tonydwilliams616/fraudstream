@@ -142,6 +142,6 @@ resource "aws_cloudwatch_metric_alarm" "data_drift" {
   threshold           = 0.25
   treat_missing_data  = "notBreaching"
 
-  alarm_actions = [data.terraform_remote_state.account.outputs.ops_alerts_topic_arn]
-  ok_actions    = [data.terraform_remote_state.account.outputs.ops_alerts_topic_arn]
+  alarm_actions = local.alert_actions
+  ok_actions    = local.alert_actions
 }

@@ -34,10 +34,11 @@
 #   ARM Fargate ~$0.04/hour together, plus logs and Prometheus samples (pennies).
 # -----------------------------------------------------------------------------
 data "terraform_remote_state" "data" {
+  count   = local.is_primary ? 1 : 0 # DR finds the replica buckets by name instead
   backend = "s3"
 
   config = {
-    bucket = "fs-tfstate-831547420318"
+    bucket = local.state_bucket
     key    = "18-data/terraform.tfstate"
     region = var.aws_region
   }
@@ -47,7 +48,7 @@ data "terraform_remote_state" "network" {
   backend = "s3"
 
   config = {
-    bucket = "fs-tfstate-831547420318"
+    bucket = local.state_bucket
     key    = "10-network/terraform.tfstate"
     region = var.aws_region
   }
@@ -57,17 +58,18 @@ data "terraform_remote_state" "ml" {
   backend = "s3"
 
   config = {
-    bucket = "fs-tfstate-831547420318"
+    bucket = local.state_bucket
     key    = "19-ml/terraform.tfstate"
     region = var.aws_region
   }
 }
 
 data "terraform_remote_state" "observability" {
+  count   = local.is_primary ? 1 : 0 # no Prometheus/Grafana in DR (CloudWatch only)
   backend = "s3"
 
   config = {
-    bucket = "fs-tfstate-831547420318"
+    bucket = local.state_bucket
     key    = "20-observability/terraform.tfstate"
     region = var.aws_region
   }
@@ -77,7 +79,7 @@ data "terraform_remote_state" "streaming" {
   backend = "s3"
 
   config = {
-    bucket = "fs-tfstate-831547420318"
+    bucket = local.state_bucket
     key    = "30-streaming/terraform.tfstate"
     region = var.aws_region
   }
@@ -97,8 +99,18 @@ locals {
   net       = data.terraform_remote_state.network.outputs
   ml        = data.terraform_remote_state.ml.outputs
   streaming = data.terraform_remote_state.streaming.outputs
-  buckets   = data.terraform_remote_state.data.outputs.bucket_names
-  metrics   = data.terraform_remote_state.observability.outputs
+
+  # DR (Phase 7): the replica buckets, by name - 18-data's state is in us-east-1.
+  buckets = local.is_primary ? data.terraform_remote_state.data[0].outputs.bucket_names : {
+    for b in ["datasets", "artefacts", "scored"] : b => "${var.project_name}-${b}-${var.aws_account_id}-${var.aws_region}"
+  }
+
+  # Prometheus (AMP) exists in the primary region only: in DR the consumer runs
+  # without its metrics sidecar, and alarms have nobody to email (the alert
+  # topic is in 00-account, us-east-1). DR alarms still change state in the
+  # CloudWatch console - an accepted gap, recorded in docs/DR.md.
+  metrics       = local.is_primary ? data.terraform_remote_state.observability[0].outputs : {}
+  alert_actions = local.is_primary ? [data.terraform_remote_state.account[0].outputs.ops_alerts_topic_arn] : []
 }
 
 # The collector's configuration (OpenTelemetry Collector YAML, passed in an
@@ -126,7 +138,7 @@ locals {
     processors = { batch = {} } # send in batches, not one request per sample
     exporters = {
       prometheus_remote_write = {
-        endpoint    = local.metrics.prometheus_remote_write_url
+        endpoint    = try(local.metrics.prometheus_remote_write_url, "") # unused in DR (no sidecar)
         auth        = { authenticator = "sigv4auth" }
         target_info = { enabled = false } # no extra target_info series
       }
@@ -247,11 +259,11 @@ module "consumer" {
     METRICS_PORT      = tostring(var.consumer_metrics_port)
   }
 
-  sidecars = [{
+  sidecars = local.is_primary ? [{
     name        = "metrics-collector"
     image       = var.collector_image
     environment = { AOT_CONFIG_CONTENT = local.collector_config }
-  }]
+  }] : []
 }
 
 # The simulator's resources used to be defined directly in this stack. These
