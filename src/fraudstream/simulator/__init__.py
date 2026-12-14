@@ -5,6 +5,7 @@ What: events.py turns the Phase 1 generator's output into a stream of
       steady rate. kafka.py sends them to MSK with IAM authentication.
       drift.py switches the world into a drift scenario while it runs;
       chargebacks.py sends the truth back later, as a bank's chargeback feed.
+      replay.py plays the scored archive back into Kafka (DR, Phase 7).
       __main__.py is the program the Fargate task runs:
       `python -m fraudstream.simulator`.
 Why:  the live system needs a realistic, endless supply of transactions from

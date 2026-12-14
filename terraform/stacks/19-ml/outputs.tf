@@ -105,3 +105,8 @@ output "champion_parameter_name" {
   description = "SSM parameter the deploy writes with the model package it verified as serving (the pipeline's champion)."
   value       = aws_ssm_parameter.champion.name
 }
+
+output "replay_role_arn" {
+  description = "Task role for the DR replay (scripts/dr/run_replay.sh overrides the simulator task's role with it)."
+  value       = aws_iam_role.replay.arn
+}

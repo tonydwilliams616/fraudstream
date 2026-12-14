@@ -24,6 +24,8 @@ Settings (environment variables):
   DRY_RUN            "1" = print messages instead of sending (no Kafka, no AWS needed
                      if DATASET_URI is a local folder)
   AWS_REGION         default us-east-1
+Replay (DR, Phase 7): `python -m fraudstream.simulator replay --from ... --to ...
+  --bucket ...` plays archived transactions back instead - fraudstream.simulator.replay.
 Stopping: ECS sends SIGTERM before stopping a task; the simulator finishes the
 message in hand, flushes what's queued, logs its totals and exits cleanly.
 """
@@ -212,6 +214,12 @@ def run(
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    # DR replay (Phase 7): the same image, run as a one-off task with
+    # `replay --from ... --to ... --bucket ...` (see fraudstream.simulator.replay).
+    if sys.argv[1:2] == ["replay"]:
+        from fraudstream.simulator.replay import main as replay_main
+
+        return replay_main(sys.argv[2:])
     settings = Settings.from_env()
 
     stopping = False
