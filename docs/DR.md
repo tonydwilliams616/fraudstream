@@ -3,16 +3,17 @@
 > **What this is:** how fraudstream keeps scoring card transactions if the
 > primary region (us-east-1) is lost, how fast it recovers (RTO) and how much
 > data it can lose (RPO), the runbook, and the measured results of the drill.
-> **Status:** DRAFT - targets and runbook written; the "Drill results" section
-> is filled in after the drill.
+> **Status:** drilled on 16 Dec 2026 - see "Drill results" at the end. RPO met
+> (no archived data lost); RTO 46 min 56 s against a 45-minute target.
 
 ## Scope
 
 - **Covered:** loss of us-east-1 - the endpoint, MSK, ECS, the registry and the
   primary S3 buckets are unreachable. Scoring is restored in **us-west-2**
   from replicated data, with the last known-good model.
-- **Not covered:** failback to us-east-1 (outline at the end), retraining in
-  the DR region, account-level loss (one account holds both regions).
+- **Written but not yet drilled:** failback to us-east-1 (runbook below).
+- **Not covered:** retraining in the DR region, account-level loss (one
+  account holds both regions).
 
 ## Targets
 
@@ -130,24 +131,113 @@ Prerequisites: AWS credentials for the fraudstream account
    with their all-stacks deploy rejected.
 4. **`configure-aws-credentials` overwrites `AWS_REGION`.** Region
    comparisons in the deploy workflow use a fixed `PRIMARY_REGION`.
+5. **The post-deploy check raced the autoscaler.** On drill day, the merge
+   deploy's `promotion verify` found the primary endpoint `Updating` (scaling
+   2 -> 3 instances at 12:07 under normal traffic) and refused - correctly, it
+   can't vouch for an endpoint mid-change. A re-run passed. Backlog: wait and
+   retry while an update is only a change of instance count.
+6. **Prove a replay by IDs, not by counters.** The first check, run while the
+   DR consumer was still working through the backlog, found 49,927 of 72,631
+   transactions re-scored; a minute later all 72,631. Comparing transaction
+   IDs between the original archive and the DR archive is what shows nothing
+   was lost.
 
-## Failback (outline, not drilled)
+## Failback runbook (written, not yet drilled)
 
-Rebuild us-east-1 with the normal deploy; replicate any data written in
-us-west-2 during the outage back (it is not replicated by the current rules);
-promote the model through the normal PR; then tear down the DR stacks.
+Returning to us-east-1 once it is healthy, without losing what was scored in
+us-west-2 during the outage. Failback is a second risky change, so it is
+planned, not rushed: the DR region keeps scoring until the primary is ready.
 
-## Drill results
+**What makes it more than "redeploy the primary":** replication runs one way
+only (us-east-1 -> us-west-2). Everything the DR consumer archived (files
+named `...ip-10-41-...`) and any chargebacks the DR simulator wrote exist
+**only in us-west-2** until they are copied back (step 4).
 
-*To be filled in after the drill.*
+1. **Rebuild us-east-1 and check it** (the normal deploy; `promotion verify`
+   runs after 40-serving):
+   ```
+   gh workflow run terraform-deploy.yml -f stack=all
+   ```
+2. **Hold the primary apps** until the data is home - the rebuild starts them,
+   so scale them to zero as soon as the apply is green:
+   ```
+   aws ecs update-service --region us-east-1 --cluster fs-apps --service fs-simulator --desired-count 0
+   aws ecs update-service --region us-east-1 --cluster fs-apps --service fs-consumer --desired-count 0
+   ```
+3. **Stop new work in DR and let it drain** (start of the failback cut-over -
+   note the time). Stop the DR simulator, then wait until the DR consumer
+   writes no new archive file for two minutes (Kafka is empty):
+   ```
+   aws ecs update-service --region us-west-2 --cluster fs-apps --service fs-simulator --desired-count 0
+   aws s3api list-objects-v2 --region us-west-2 --bucket fs-scored-831547420318-us-west-2 --prefix "scored/dt=$(date -u +%F)/" --query "sort_by(Contents[?contains(Key,'ip-10-41')],&LastModified)[-1].[Key,LastModified]"
+   ```
+   Then stop the DR consumer the same way (`fs-consumer`, desired count 0).
+4. **Bring the DR data home.** Only the DR consumer's archive files, and the
+   chargeback files (the ones replicated from us-east-1 already exist there
+   with the same size, so `--size-only` skips them):
+   ```
+   aws s3 sync s3://fs-scored-831547420318-us-west-2/scored/ s3://fs-scored-831547420318/scored/ --exclude "*" --include "*ip-10-41*" --source-region us-west-2 --region us-east-1
+   aws s3 sync s3://fs-scored-831547420318-us-west-2/labels/ s3://fs-scored-831547420318/labels/ --size-only --source-region us-west-2 --region us-east-1
+   ```
+   No replication loop: the copies are new objects in us-east-1 and are
+   replicated to us-west-2 again (same keys, a new version), but the replica
+   bucket has no rule of its own.
+5. **Reconcile the model.** If a model was promoted in DR, register its run
+   in the us-east-1 registry and promote it with the normal PR; otherwise
+   us-east-1 keeps serving what `model.auto.tfvars` pins.
+6. **Cut over: start the primary apps** (consumer first, then simulator) and
+   check new `...ip-10-40-...` archive files appear. The time since step 3 is
+   the failback outage. Transactions scored in both regions are absorbed by
+   the transaction_id de-duplication every reader applies.
+   ```
+   aws ecs update-service --region us-east-1 --cluster fs-apps --service fs-consumer --desired-count 1
+   aws ecs update-service --region us-east-1 --cluster fs-apps --service fs-simulator --desired-count 1
+   ```
+7. **Tear down only the DR hourly stacks** (the destroy workflow would take
+   both regions down), then check:
+   ```
+   for s in 40-serving 35-apps 30-streaming 15-nat; do scripts/tf-region.sh us-west-2 "$s" destroy -auto-approve; done
+   python scripts/ops/check_teardown.py --region us-west-2
+   ```
+   The pilot light (network, roles, replicas, DR registry) stays.
+
+| | fraudstream | A real bank |
+| --- | --- | --- |
+| Switching traffic | Start/stop our own simulator | DNS or global load-balancer failover (e.g. Route 53 health checks), often automated |
+| Data written in DR | Copied back by hand (step 4) | Two-way replication keeps both regions in step |
+| When | Any time after the primary is healthy | A planned change window, with its own rollback plan |
+
+## Drill results - 16 Dec 2026
+
+The outage was simulated by stopping the primary simulator and consumer
+(desired count 0) rather than tearing the primary down, so the DR deploy
+didn't wait behind a teardown on the shared Terraform state lock. Both regions
+were torn down together afterwards.
 
 | | Result |
 | --- | --- |
-| Date | |
-| T0 (disaster declared) | |
-| Newest archive file in us-west-2 at T0 (RPO) | |
-| Hourly stacks built | |
-| Endpoint InService | |
-| First transaction scored in DR (RTO) | |
-| Replay window, records, duplicates, delivered | |
-| Teardown, check_teardown both regions | |
+| Before T0 | us-east-1 rebuilt from main; PR #79 plans against the running stack: **No changes** for all four hourly stacks; scoring at ~20 transactions/s |
+| **T0** (disaster declared) | **13:01:48 UTC** - primary simulator and consumer stopped |
+| **RPO** | Newest us-east-1 archive file (13:02:21, the consumer's final flush on shutdown) was already in us-west-2: **no archived data lost**. Not measured: transactions produced to MSK but not yet scored at T0 - in a real outage those are lost with the region |
+| DR deploy | One workflow run (`region=us-west-2`, `stack=all`), apply 44 min 53 s; MSK creation the largest part |
+| Model | `fs-fraud-detection/1` in us-west-2 (= us-east-1 v9) Approved, `promotion verify` confirmed it serving, recorded as champion in us-west-2 at 13:47:56 |
+| **RTO** | First archive file from the DR consumer (`ip-10-41-...`) at 13:48:44: **46 min 56 s** - the 45-minute target **missed by about 2 minutes** |
+| Replay | Scoring hour 12:00 from the replica bucket: 60 files (one per minute, none missing), 72,631 transactions, 0 duplicates, ~100/s; **72,631 of 72,631 re-scored in us-west-2, 0 missing** (checked by transaction ID) |
+| Teardown | One destroy run for both regions (16 min 32 s, green); `check_teardown.py` **PASS** in us-east-1 and in us-west-2 - nothing billed by the hour left in either region |
+
+### What the drill showed
+
+- **The data side works**: replication, the backfill and the KMS fix mean the
+  DR region had every archived transaction, the model and the images before
+  the outage started; nothing had to be copied after T0.
+- **The RTO is an infrastructure-build time.** The stacks are applied one
+  after another (network, NAT, ML, MSK, apps, endpoint) and MSK alone takes
+  20-40 minutes. Ways to get under 45 minutes, cheapest first:
+  - apply 15-nat and 30-streaming in parallel (both only need the network) -
+    saves the NAT's few minutes;
+  - start the DR deploy without waiting for an approval click during a
+    declared disaster;
+  - keep MSK running in us-west-2 (warm standby): ~$0.61/hour all the time,
+    and the RTO drops to roughly the endpoint and apps (~15 minutes).
+  A real bank would choose by the impact tolerance set for the service; for
+  post-authorisation fraud monitoring, ~45 minutes is defensible.
