@@ -26,10 +26,11 @@
 #       which is real lag.
 # -----------------------------------------------------------------------------
 data "terraform_remote_state" "account" {
+  count   = local.is_primary ? 1 : 0 # the alert topic lives in the primary region only
   backend = "s3"
 
   config = {
-    bucket = "fs-tfstate-831547420318"
+    bucket = local.state_bucket
     key    = "00-account/terraform.tfstate"
     region = var.aws_region
   }
@@ -54,6 +55,6 @@ resource "aws_cloudwatch_metric_alarm" "consumer_lag" {
   threshold           = 3000
   treat_missing_data  = "notBreaching"
 
-  alarm_actions = [data.terraform_remote_state.account.outputs.ops_alerts_topic_arn]
-  ok_actions    = [data.terraform_remote_state.account.outputs.ops_alerts_topic_arn]
+  alarm_actions = local.alert_actions
+  ok_actions    = local.alert_actions
 }

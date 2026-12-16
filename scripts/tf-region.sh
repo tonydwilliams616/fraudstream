@@ -11,6 +11,8 @@
 #           range, AZs, image accounts) and names from this
 #         - TF_DATA_DIR=.terraform-<region>: a separate init folder per region,
 #           so a later command can never use the other region's state by mistake
+#         - <region>.tfvars in the stack folder, if there is one, for values
+#           that differ per region and can't be worked out (40-serving's model)
 # Why:  a DR instance must never read or write state in the region it is
 #       recovering from, and a laptop must never confuse the two instances.
 #
@@ -60,6 +62,15 @@ if [[ "$region" != "$PRIMARY_REGION" ]]; then
     -backend-config="bucket=fs-tfstate-${ACCOUNT_ID}-${region}"
     -backend-config="region=${region}"
   )
+fi
+
+# Per-region settings a stack keeps in <region>.tfvars (e.g. 40-serving's DR
+# model pin). Loaded for plan/apply/destroy after the *.auto.tfvars files, so
+# its values win.
+if [[ -f "${region}.tfvars" ]]; then
+  export TF_CLI_ARGS_plan="-var-file=${region}.tfvars"
+  export TF_CLI_ARGS_apply="-var-file=${region}.tfvars"
+  export TF_CLI_ARGS_destroy="-var-file=${region}.tfvars"
 fi
 
 echo ">> ${stack} in ${region} (state: ${TF_DATA_DIR})" >&2

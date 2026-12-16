@@ -20,6 +20,8 @@ crash.*.log
 # ...except the served-model pin: a reviewed, committed choice with no secrets
 # (terraform/stacks/40-serving/model.auto.tfvars).
 !terraform/stacks/40-serving/model.auto.tfvars
+# ...and per-region settings for DR instances (no secrets; see the files)
+!terraform/stacks/*/us-west-2.tfvars
 
 # Ignore override files as they are usually used to override resources locally and so
 # are not checked in
