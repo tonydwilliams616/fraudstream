@@ -13,7 +13,8 @@ drift detection, retraining, DR – not model accuracy.
 Phase 1 (foundations, data and baseline model) – complete. Phase 2 (streaming and serving) –
 complete. Phase 3 (training pipeline and evaluation gate) – complete. Phase 4 (safe deployment
 and scaling) – complete. Phase 5 (observability and SLOs) – complete. Phase 6 (drift detection,
-automated retraining and promotion) – complete. Next: Phase 7 (disaster recovery).
+automated retraining and promotion) – complete. Phase 7 (disaster recovery) – complete, drilled
+16 Dec 2026. Next: Phase 8 (shadow testing).
 
 ### Phase 1 – data and baseline model
 
@@ -364,11 +365,74 @@ rose from ~11 to 27 a minute - the model's decisions changed before anyone retra
 SQS, EventBridge and the SSM parameters effectively free; the EventBridge connection's secret
 ~$0.40/month (persistent). Everything hourly is in 35-apps, destroyed nightly.
 
+### Phase 7 – disaster recovery
+
+```
+us-east-1 (primary)                                 us-west-2 (DR, pilot light)
+  S3 datasets / artefacts / scored ---- CRR ---->     replica buckets (SSE-KMS re-encrypted)
+  ECR fs/* --------------------- replication ---->    replica repositories (same digests)
+  Terraform state fs-tfstate-...                      fs-tfstate-...-us-west-2
+  registry: fs-fraud-detection/9   -- re-register --> fs-fraud-detection/1 (from replicated files)
+  network, roles (always)                             network 10.41.0.0/16, roles *-us-west-2 (always)
+  NAT, MSK, apps, endpoint (hourly)                   NAT, MSK, apps, endpoint - built only in a disaster
+                                                      archive replay -> DR Kafka -> DR consumer
+```
+
+- **Pilot light.** The cheap, persistent pieces exist in us-west-2 all the time (replicas,
+  images, network, roles, the registry entry, a state bucket); the hourly ones are built only in
+  a drill or a disaster, with one workflow run: `region=us-west-2`, `stack=all`.
+- **One stack, two regions.** Every region-aware stack is the same code run per region
+  (`scripts/tf-region.sh`): that region's own state bucket (`-backend-config`), per-region
+  settings in variable maps, a region suffix on IAM role names outside the primary. A DR
+  instance never reads state from us-east-1. The refactor was proven by "No changes" plans
+  for every stack against the running primary.
+- **Data across.** S3 Cross-Region Replication for datasets, artefacts and the scored archive -
+  including SageMaker's SSE-KMS outputs, re-encrypted with the DR region's key; deletes are not
+  replicated. Objects from before replication were backfilled with S3 Batch Replication and
+  checked by counting both sides. ECR replication keeps image digests identical.
+- **The model across.** A model package belongs to one region, so the last known-good run is
+  re-registered in the us-west-2 registry from its replicated files only, and pinned in git
+  (`40-serving/us-west-2.tfvars`).
+- **Kafka is not replicated.** The archive is the system of record: a one-off ECS task replays
+  a window of it into the DR cluster (producer replay - new offsets, de-duplicated downstream).
+- Runbook, targets, accepted gaps and the failback runbook: [docs/DR.md](docs/DR.md).
+
+**Drilled 16 Dec 2026** (primary apps stopped at T0 to simulate losing the region):
+
+| Check | Result |
+|---|---|
+| Region-aware stacks vs running primary | **No changes** for all hourly stacks (twice) |
+| RPO | Newest us-east-1 archive file (the consumer's final flush, 33 s after T0) already in us-west-2: **no archived data lost** |
+| DR build | One workflow run, 44 min 53 s; DR model Approved, verified serving, recorded as champion |
+| **RTO** (T0 to first transaction scored in DR) | **46 min 56 s** against a 45-minute target – MSK creation dominates |
+| Replay of the last full hour | 60 files, 72,631 transactions, 0 duplicates → **72,631 / 72,631 re-scored** in us-west-2 (by transaction ID) |
+| Teardown | Both regions in one run; nothing billed by the hour left in either |
+
+#### What the tests taught
+
+- **"Complete, 0 failed" is not proof.** The first backfill copied 26 of 112 artefacts: replication
+  skips SSE-KMS objects unless the rule includes them, and every SageMaker output is SSE-KMS.
+  Counting both sides found it.
+- **Refactor the primary with zero changes.** The DR code was merged only after its plans showed
+  "No changes" against the live primary – which needed the stack up, because a plan against
+  nothing proves nothing.
+- **Recovery mustn't depend on the failed region** – not its state bucket, not its STS endpoint,
+  not its registry. And `configure-aws-credentials` silently overwrites `AWS_REGION`.
+- **A check can race the autoscaler.** The post-deploy `verify` found the endpoint `Updating`
+  (scaling 2 → 3) and refused; a re-run passed.
+- **The RTO is a build time.** Missed by ~2 minutes; options with their costs are in DR.md
+  (parallel applies, no approval click, a warm MSK standby at ~$0.61/hour).
+
+**Cost:** persistent DR pieces well under $1/month (replica storage, image copies, an idle VPC);
+a drill ~$5 for the DR region while it runs, torn down by the same nightly teardown, which now
+covers both regions.
+
 ## Repository layout
 
 ```
 terraform/
-  bootstrap/           applied by hand once: state bucket + GitHub OIDC roles (see its README)
+  bootstrap/           applied by hand once: state buckets (primary + DR region) + GitHub OIDC
+                       roles (see its README)
   modules/
     cost-guardrails/   budgets, alerts, anomaly detection
     s3-bucket/         one data bucket with the baseline settings
@@ -376,10 +440,11 @@ terraform/
                        optional non-essential sidecars
   stacks/              one state file per stack, applied in numeric order
     00-account/        P  budgets + ops-alerts SNS topic (customer-managed KMS key)
-    05-registry/       P  ECR repositories (simulator, consumer, pipeline)
+    05-registry/       P  ECR repositories (simulator, consumer, pipeline), replicated to us-west-2
     10-network/        P  VPC over 3 AZs: public/app/data subnets, S3 endpoint, flow logs, security groups
     15-nat/            E  NAT gateway per AZ + default routes for the app subnets
-    18-data/           P  S3: datasets, artefacts, scored archive, endpoint data capture
+    18-data/           P  S3: datasets, artefacts, scored archive, endpoint data capture;
+                          DR replicas + cross-region replication (incl. SSE-KMS objects)
     19-ml/             P  IAM roles (endpoint, ECS tasks, pipeline, drift + retrain checks),
                           model registry group, approval -> GitHub promotion trigger,
                           /fs/model/champion
@@ -397,15 +462,20 @@ terraform/
   python-ci.yml          ruff + pytest -> single "python-ci-passed" check
   images.yml             build, smoke-test and Trivy-scan images (apps ARM64, pipeline x86); push to ECR on main
   training-pipeline.yml  upsert and run the SageMaker training pipeline; by hand with overrides
-  terraform-deploy.yml   plan on PR (comment), approval-gated apply on main, one-click rebuild
-  terraform-destroy.yml  nightly teardown of ephemeral stacks + SageMaker sweep + verify
+  terraform-deploy.yml   plan on PR (comment), approval-gated apply on main, one-click rebuild;
+                         region input for a DR build (us-west-2: the DR-capable stacks)
+  terraform-destroy.yml  nightly teardown of ephemeral stacks in both regions + SageMaker sweep + verify
                          (a late scheduled run stands down if a session is in progress)
   promote-model.yml      an approved model version -> promotion PR with the gate's evidence
 docker/                container images (simulator, consumer, pipeline steps)
 docs/security.md       image scanning policy, accepted risk, hardening backlog
+docs/DR.md             disaster recovery: targets, runbook, accepted gaps, drill results, failback
 docs/images/           dashboard screenshots used in this README
 scripts/
   setup-github.sh      repo variables, secret, environments, branch protection
+  tf-region.sh         run a stack in a region: that region's state bucket, settings and init folder
+  dr/register_dr_model.py  register the last known-good model in the DR registry (replicated files only)
+  dr/run_replay.sh     replay an archive window into the DR cluster (one-off ECS task)
   data/make_dataset.py generate a dataset version -> data/ and s3://fs-datasets-.../
   train/train_baseline.py  train + evaluate the baseline model -> models/<run-id>/
   train/package_model.py   model card + SageMaker model.tar.gz -> s3://fs-artefacts-.../
@@ -414,11 +484,13 @@ scripts/
   serve/register_broken_model.py  a deliberately broken model for the rollback test
   ops/check_scoring.py     scored archive: lost or duplicated transactions, latency
   ops/load_test.py         real test-day traffic at a fixed rate, to prove auto scaling
-  ops/check_teardown.py    after a teardown: proves nothing billed by the hour is left
+  ops/check_teardown.py    after a teardown: proves nothing billed by the hour is left (--region)
+  ops/backfill_replication.sh  copy pre-existing objects to the DR region; verify by counting
 src/fraudstream/       the Python package (pip install -e ".[dev,train,stream]")
   generator/           synthetic cardholders, shops, transactions and fraud, from one seed
   features/            FeatureBuilder: the one place features are calculated
-  simulator/           streams synthetic transactions into Kafka (python -m fraudstream.simulator)
+  simulator/           streams synthetic transactions into Kafka (python -m fraudstream.simulator);
+                       replay.py plays the scored archive back into Kafka (DR)
   consumer/            scores the stream with the deployed model (python -m fraudstream.consumer);
                        metrics.py = its Prometheus metrics
   msk.py               MSK connection settings (IAM auth) and topic set-up
@@ -439,7 +511,8 @@ tests/                 pytest: generator, features, leakage, skew, reproducibili
                        endpoint format, consumer (scoring, checkpoint order, hand-overs), audit,
                        pipeline definition and gate, promotion, plan guard, consumer metrics,
                        teardown check, drift switch, chargebacks, PSI and drift check,
-                       training-set builder, retrain readiness and replay
+                       training-set builder, retrain readiness and replay, DR model registration,
+                       archive replay
 pyproject.toml         package definition, dependencies, pytest and ruff settings
 ```
 
