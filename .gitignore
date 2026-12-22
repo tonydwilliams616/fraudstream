@@ -60,6 +60,8 @@ __pycache__/
 /data/
 # Local training runs - the copies that matter go to the artefacts bucket (step 4)
 /models/
+# Local explanation reports (python -m fraudstream.explain) - regenerated from saved files
+/reports/
 *.pyc
 .venv/
 .pytest_cache/

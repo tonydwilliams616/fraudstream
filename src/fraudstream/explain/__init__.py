@@ -8,6 +8,8 @@ Why:  a score on its own can't be checked, challenged or explained to a
       customer. Fraud analysts need reasons to work an alert quickly, and the
       importance ranking shows what the model relies on - and whether that
       changed after drift.
+      run.py (and python -m fraudstream.explain) applies that to a batch: the
+      test days of a dataset version or some hours of the scored archive.
 Where it runs: offline, from a model file and saved features (the scored
       archive or a dataset version). Nothing here is on the live scoring path,
       so the images workflow ignores this folder.
