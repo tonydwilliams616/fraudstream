@@ -31,6 +31,9 @@ on:
       - "docker/**"
       - ".dockerignore"
       - ".github/workflows/images.yml"
+      # Offline explanations (SHAP) aren't in any image's job: changing them
+      # mustn't rebuild images, because that also starts a training pipeline run.
+      - "!src/fraudstream/explain/**"
   push:
     branches: [main]
     paths:
@@ -39,6 +42,9 @@ on:
       - "docker/**"
       - ".dockerignore"
       - ".github/workflows/images.yml"
+      # Offline explanations (SHAP) aren't in any image's job: changing them
+      # mustn't rebuild images, because that also starts a training pipeline run.
+      - "!src/fraudstream/explain/**"
   workflow_dispatch:
 
 permissions:
