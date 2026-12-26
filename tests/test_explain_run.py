@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from fraudstream.explain.__main__ import main
 from fraudstream.explain.reasons import REASON_GROUPS
 from fraudstream.explain.run import (
     Report,
@@ -135,7 +136,7 @@ def tiny(tmp_path_factory):
     )
     folder = tmp_path_factory.mktemp("model")
     booster.save_model(folder / "model.json")
-    booster.save_model(folder / "xgboost-model")  # SageMaker's file name (JSON inside)
+    (folder / "xgboost-model").write_bytes((folder / "model.json").read_bytes())  # SageMaker's name
     with tarfile.open(folder / "model.tar.gz", "w:gz") as tar:
         tar.add(folder / "xgboost-model", arcname="xgboost-model")
     table = x.assign(transaction_id=[f"t{i}" for i in range(n)], is_fraud=y)
@@ -174,3 +175,28 @@ def test_archive_scores_must_match_the_model(tiny):
 
     with pytest.raises(WrongModelError, match="isn't the model"):
         explain(booster, archived.assign(score=scores * 0.5))
+
+
+def test_rescore_explains_another_model_on_archived_features(tiny, tmp_path):
+    folder, table, _ = tiny
+    rows = table.head(300)
+    records = [
+        record(
+            t,
+            score=0.123,  # what some OTHER model decided - must be set aside
+            alert=False,
+            **{f: float(rows.loc[i, f]) for f in FEATURE_COLUMNS},
+        )
+        for i, t in zip(rows.index, rows["transaction_id"], strict=True)
+    ]
+    s3 = FakeS3({PREFIX + "a.jsonl.gz": records})
+    argv = [
+        "--model", str(folder / "model.json"), "--archive-bucket", "bucket",
+        "--from", "2026-12-16T12", "--to", "2026-12-16T13", "--out", str(tmp_path),
+    ]  # fmt: skip
+    with pytest.raises(WrongModelError):  # without --rescore: not the model that decided
+        main(argv, s3=s3)
+    assert main([*argv, "--rescore", "--threshold", "0.5"], s3=s3) == 0
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["alerts"] > 0  # this model's own alerts, not the archived "no alert"
+    assert summary["source"]["rescored_at"] == 0.5

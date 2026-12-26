@@ -14,7 +14,7 @@ Phase 1 (foundations, data and baseline model) – complete. Phase 2 (streaming 
 complete. Phase 3 (training pipeline and evaluation gate) – complete. Phase 4 (safe deployment
 and scaling) – complete. Phase 5 (observability and SLOs) – complete. Phase 6 (drift detection,
 automated retraining and promotion) – complete. Phase 7 (disaster recovery) – complete, drilled
-16 Dec 2026. Next: Phase 8 (shadow testing).
+16 Dec 2026. Add-on: explainability (SHAP) – complete. Next: Phase 8 (shadow testing).
 
 ### Phase 1 – data and baseline model
 
@@ -427,6 +427,62 @@ us-east-1 (primary)                                 us-west-2 (DR, pilot light)
 a drill ~$5 for the DR region while it runs, torn down by the same nightly teardown, which now
 covers both regions.
 
+### Add-on – explainability (SHAP)
+
+```
+model file (local or S3) ---+
+                            +--> TreeSHAP (XGBoost pred_contribs) --> additivity check
+dataset test days  or       |       |
+scored archive hours -------+       +--> 9 reasons --> top 3 per alert   (alerts.jsonl)
+  (stored features, real decisions)             +--> mean |SHAP|, all rows vs alerts (importance.md)
+```
+
+- **Exact and checked.** SHAP values come from the TreeSHAP built into XGBoost
+  (`pred_contribs`): no extra library, milliseconds per batch. Every row's values must add up to
+  the model's own output or nothing is reported.
+- **Reasons, not columns.** Correlated features are added up into 9 reasons (`amount` =
+  amount + log_amount, `burst_of_purchases` = the three velocity counts, ...). SHAP is additive,
+  so grouping loses nothing. Reason codes list only pushes **towards** fraud, with the feature
+  values behind them; missing values are shown as missing, because "no history yet" is
+  information to the model.
+- **The right model, proven.** From the archive, every score is recomputed from the stored
+  features and must match the score the endpoint returned (worst gap seen: 0.0000006). A window
+  holding two model versions must be narrowed to one. `--rescore` asks a what-if instead: how
+  another model would have decided on the same archived features.
+- **Offline, $0.** Nothing runs on the live path; the images workflow ignores
+  `src/fraudstream/explain/`, so changes to it don't rebuild images or start a pipeline run.
+
+**What it showed on the real drift episodes** (prices doubled; same model v2 unless noted):
+
+| Window | Alerts | Alerts citing `spend_vs_usual` | Reading |
+|---|---|---|---|
+| 28 Nov, hour before the switch | 0.65% of 24,168 | 8% | baseline |
+| 28 Nov, hour of the switch | **0.99%** of 35,659 | 22% | short alert spike |
+| 28 Nov, first full drifted hour | 0.72% of 36,269 | **39%** | rate back to normal, reasons not |
+| 7 Dec, drifted hour (drift from the start) | 0.69% of 71,215 | – | no spike, no shift |
+| 7 Dec, same hour, retrained v9 (`--rescore`) | 402 vs v2's 490 | – | fewer alerts, different reasons |
+
+#### What the tests taught
+
+- **Data drift is not the same as harm.** The input alarm (amount PSI 0.39) fired both times, but
+  v2's decisions moved only briefly on 28 Nov and not at all on 7 Dec.
+- **The same drift can matter or not, depending on the model's state.** On 28 Nov cards had an
+  hour of old-price history, so doubled prices looked like customers spending far more than usual:
+  alerts citing `spend_vs_usual` rose five-fold. On 7 Dec histories were built at doubled prices
+  from the start, so the ratio stayed normal.
+- **A recovered alert rate can hide a changed model.** The rate returned to normal within an hour
+  while the reasons behind the alerts stayed shifted. Counting reason codes showed it; the average
+  importance moved only 2 points.
+- **SHAP found a skew inside a model.** The retrained v9, trained on one live session, leans
+  three times more on `card_history` than v2 – partly how long the session had been running,
+  not the customer. Training on longer history, or rebuilding card histories from the event
+  log, removes it.
+- **Gain is not importance for decisions.** For the Phase 1 baseline, training gain gives
+  `shop_type` 44%; SHAP on its test-day alerts gives it about 20%, and gives `time_of_day` 20%
+  against 4% of the gain.
+
+**Cost:** $0 – local files, or a few S3 reads of the archive.
+
 ## Repository layout
 
 ```
@@ -504,6 +560,8 @@ src/fraudstream/       the Python package (pip install -e ".[dev,train,stream]")
                        (python -m fraudstream.feedback)
   retrain/             retrain requests -> readiness -> build + start the pipeline
                        (python -m fraudstream.retrain)
+  explain/             SHAP reason codes and importance, offline from a dataset or the archive
+                       (python -m fraudstream.explain)
   promotion.py         promote / check / verify / pr-body for a model version, records the champion
                        (python -m fraudstream.promotion)
   deploy_guard.py      refuses plans that would replace the endpoint or MSK
