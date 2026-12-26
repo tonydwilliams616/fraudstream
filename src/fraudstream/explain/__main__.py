@@ -12,6 +12,10 @@ Examples:
   python -m fraudstream.explain --model s3://<artefacts bucket>/<key>/model.tar.gz \
       --archive-bucket <scored bucket> --from 2026-12-16T12 --to 2026-12-16T13 \
       --model-version 9 --out reports/shap/live-v9
+  Add --rescore --threshold T to ask "what would THIS model have decided on
+  those archived features?" - e.g. the retrained model on the drifted traffic
+  the old model scored. The archived scores and alerts are set aside, so the
+  score check doesn't apply: the alerts are this model's own.
 """
 
 from __future__ import annotations
@@ -48,13 +52,20 @@ def parse(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--to", dest="end", type=utc_hour, help="archive: end hour (exclusive)")
     p.add_argument("--model-version", type=int, help="archive: only records scored by this version")
     p.add_argument(
-        "--threshold", type=float, help="dataset: alert threshold (default: metrics.json)"
+        "--threshold", type=float, help="alert threshold (dataset default: metrics.json)"
+    )
+    p.add_argument(
+        "--rescore",
+        action="store_true",
+        help="archive: ignore the archived decisions; score with --model at --threshold",
     )
     p.add_argument("--top-k", type=int, default=3, help="reasons per alert, default 3")
     p.add_argument("--out", type=Path, required=True, help="report folder")
     args = p.parse_args(argv)
     if args.archive_bucket and not (args.start and args.end):
         p.error("--archive-bucket needs --from and --to")
+    if args.rescore and not (args.archive_bucket and args.threshold is not None):
+        p.error("--rescore is for --archive-bucket and needs --threshold")
     return args
 
 
@@ -79,11 +90,15 @@ def main(argv: list[str], env=os.environ, s3=None) -> int:
         prefixes = hour_prefixes(args.start, args.end)
         table = from_archive(s3, args.archive_bucket, prefixes, args.model_version)
         threshold = None
+        if args.rescore:  # this model's own decisions, not the archived ones
+            table = table.drop(columns=["score", "alert"])
+            threshold = args.threshold
         source = {
             "archive": args.archive_bucket,
             "from": prefixes[0],
             "to": prefixes[-1],
-            "model_version": args.model_version,
+            "scored_by_version": args.model_version,
+            "rescored_at": threshold,
         }
     source["model"] = args.model
 
